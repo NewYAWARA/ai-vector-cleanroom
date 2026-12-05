@@ -502,8 +502,8 @@
     },
     {
       "path": "tests/run_designer_benchmark.py",
-      "sha256": "4D863C961191A31E69C1A6B5E86D493D143E03CCBBDD5DAC2D99552BF5499928",
-      "size": 64522
+      "sha256": "254FF8554F2696CF21C6A847A39943B3518C83418D049BB92826F3EFEA7E2EF7",
+      "size": 75421
     },
     {
       "path": "tests/run_highres_test.bat",
@@ -777,8 +777,8 @@
     },
     {
       "path": "tests/test_run_designer_benchmark.py",
-      "sha256": "23D625296E140D6CA1E441B430EC7703B0AB525D85402E9E6C5AC9354810B7A1",
-      "size": 50264
+      "sha256": "25E305E141DB778C990912B7FE25E1781D943D0728AFDD13FE3D37FAD9189BB9",
+      "size": 67517
     },
     {
       "path": "tests/test_scene_graph_postprocess.py",

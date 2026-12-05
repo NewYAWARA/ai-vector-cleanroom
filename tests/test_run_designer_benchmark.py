@@ -3,7 +3,9 @@
 No real conversion runs here. The converter, the benchmark generator and the
 fidelity metrics are replaced by fakes; only the handoff export is real.
 """
+import ast
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
@@ -106,8 +108,9 @@ def _alive(pid):
         kernel32.CloseHandle(handle)
 
 
-# A converter report whose curve-refit subset search stopped with blocks left, plus a timed-out
-# contour search and a finished search that must not count.
+# An older converter report (no stop_reason) whose curve-refit subset search stopped with blocks
+# left and no probe run, so its 45 s clock stopped it, plus a timed-out contour search and a
+# finished search that must not count.
 LIMITED_REPORT = {
     "curve_refit": {"subset_fallback": {"bounded_subset_search": {
         "policy": "bounded_divide_and_keep_verified_blocks", "status": "no_verified_subset_within_budget",
@@ -119,11 +122,42 @@ LIMITED_REPORT = {
 }
 
 
+def _curve_search(*, probes, remaining, stop_reason=None, seconds=12.5):
+    """A curve-refit block-search record as the converter writes it.
+
+    remaining None leaves out remaining_block_count, as a search whose loop raised does.
+    """
+    record = {"policy": "bounded_divide_and_keep_verified_blocks", "maximum_probes": 24,
+              "attempts": [{"rollback_ids": [f"p{index:02d}"], "accepted": index % 3 == 0}
+                           for index in range(probes)],
+              "status": "no_verified_subset_within_budget", "optimality_proven": False,
+              "machine_elapsed_seconds": seconds}
+    if remaining is not None:
+        record["remaining_block_count"] = remaining
+    if stop_reason is not None:
+        record["stop_reason"] = stop_reason
+    return record
+
+
+def _refit_report(search):
+    """A report that keeps the search twice, as the converter does: in the stage and in its proposal."""
+    fallback = {"status": "all_refits_rolled_back", "bounded_subset_search": search}
+    return {"editability_enhancements": {"stages": {"curve_refit": {
+        "before_svg_sha256": "ab" * 32, "subset_fallback": fallback,
+        "proposal": {"transaction_subset_fallback": copy.deepcopy(fallback)}}}}}
+
+
+# A report whose only limits are fixed work caps: a count, not a clock, stopped that work.
+CAPPED_REPORT = {**_refit_report(_curve_search(probes=24, remaining=2, stop_reason="probe_cap")),
+                 "strokes": {"deferred": [{"reason": "native_straight_cap_search_budget_exhausted"}]}}
+
+
 class FakeConverter:
     """subprocess.run stand-in: one result_<stem> folder per one-image input folder."""
 
-    def __init__(self, *, barrier=None, fail=None):
+    def __init__(self, *, barrier=None, fail=None, reports=None):
         self.calls, self.lock, self.barrier, self.fail = [], threading.Lock(), barrier, fail or {}
+        self.reports = reports or {}
 
     def __call__(self, command, **kwargs):
         inputs = Path(command[command.index("--input") + 1])
@@ -149,6 +183,8 @@ class FakeConverter:
                 (result / f"{stem}_vector.svg").write_text("<svg", encoding="utf-8")
             if mode == "limited":
                 (result / "report.json").write_text(json.dumps(LIMITED_REPORT), encoding="utf-8")
+            if stem in self.reports:
+                (result / "report.json").write_text(json.dumps(self.reports[stem]), encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, "Done.", "")
 
 
@@ -560,6 +596,154 @@ class ExportTests(unittest.TestCase):
             self.assertIn("FileNotFoundError", outcome["error"])
 
 
+class SearchLimitTests(unittest.TestCase):
+    """Which limit stopped a converter search, and whether machine load could have moved it."""
+
+    def hits(self, report):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            return harness.search_limit_hits(folder)
+
+    def test_recorded_stop_reason_decides_the_curve_refit_marker(self):
+        cases = (("search_space_exhausted", 16, 0, {}, {}),
+                 ("probe_cap", 24, 2, {}, {"curve_refit_probe_cap": 1}),
+                 ("wall_clock_budget", 18, 2, {"curve_refit_wall_clock": 1}, {}),
+                 # The search loop raised: no limit stopped it, and no block count was recorded.
+                 ("error", 3, None, {}, {}),
+                 # A reason this harness does not know may be a clock: it stays a load warning.
+                 ("wall_clock_safety_stop", 5, 2, {"curve_refit_stop:wall_clock_safety_stop": 1}, {}))
+        for reason, probes, remaining, load, deterministic in cases:
+            with self.subTest(reason=reason):
+                report = _refit_report(_curve_search(probes=probes, remaining=remaining, stop_reason=reason))
+                self.assertEqual(self.hits(report), {"search_limits": load, "deterministic_limits": deterministic})
+
+    def test_a_failure_after_the_search_loop_keeps_the_marker_of_its_stop(self):
+        """The converter writes "error" only when the loop raised; a failed final revalidation keeps the loop's reason."""
+        for reason, probes, load, deterministic in (("probe_cap", 24, {}, {"curve_refit_probe_cap": 1}),
+                                                    ("wall_clock_budget", 9, {"curve_refit_wall_clock": 1}, {})):
+            with self.subTest(reason=reason):
+                search = _curve_search(probes=probes, remaining=2, stop_reason=reason)
+                search.update(status="unavailable_fail_closed", error="RuntimeError('renderer failed')")
+                self.assertEqual(self.hits(_refit_report(search)),
+                                 {"search_limits": load, "deterministic_limits": deterministic})
+
+    def test_older_reports_without_stop_reason_are_derived_from_the_loop_state(self):
+        cases = ((16, 0, "search_space_exhausted", {}, {}),
+                 (24, 2, "probe_cap", {}, {"curve_refit_probe_cap": 1}),
+                 (18, 2, "wall_clock_budget", {"curve_refit_wall_clock": 1}, {}))
+        for probes, remaining, reason, load, deterministic in cases:
+            with self.subTest(reason=reason):
+                search = _curve_search(probes=probes, remaining=remaining)
+                self.assertNotIn("stop_reason", search)
+                self.assertEqual(harness.curve_refit_stop_reason(search), reason)
+                self.assertEqual(self.hits(_refit_report(search)),
+                                 {"search_limits": load, "deterministic_limits": deterministic})
+        self.assertIsNone(harness.curve_refit_stop_reason({"policy": harness.CURVE_REFIT_SEARCH_POLICY}))
+
+    def test_a_mirrored_search_is_counted_once_and_a_different_search_again(self):
+        report = _refit_report(_curve_search(probes=24, remaining=2, stop_reason="probe_cap"))
+        stage = report["editability_enhancements"]["stages"]["curve_refit"]
+        self.assertEqual(stage["proposal"]["transaction_subset_fallback"], stage["subset_fallback"])
+        self.assertEqual(self.hits(report)["deterministic_limits"], {"curve_refit_probe_cap": 1})
+        report["another_stage"] = _curve_search(probes=24, remaining=1, stop_reason="probe_cap", seconds=3.25)
+        self.assertEqual(self.hits(report)["deterministic_limits"], {"curve_refit_probe_cap": 2})
+
+    def test_any_record_stopped_by_a_wall_clock_is_load_dependent(self):
+        stopped = {"schema": "some-later-stage/v1", "status": "unchanged", "stop_reason": "wall_clock_budget"}
+        skipped = [{"id": f"shape-{index}", "status": "skipped", "reason": "wall_clock_budget"} for index in range(2)]
+        cases = (("a stop record and its copy",
+                  {"stage": stopped, "stage_copy": copy.deepcopy(stopped), "other": {"stop_reason": "probe_cap"}},
+                  {"wall_clock_budget": 1}),
+                 ("two skipped candidates and their copies",
+                  {"stage": {"skipped": skipped}, "proposal": {"skipped": copy.deepcopy(skipped)}},
+                  {"wall_clock_budget": 2}),
+                 ("a clock reason this harness does not know",
+                  {"stage": {"status": "unchanged", "stop_reason": "wall_clock_safety_stop"}},
+                  {"wall_clock_safety_stop": 1}))
+        for name, report, load in cases:
+            with self.subTest(name):
+                self.assertEqual(self.hits(report), {"search_limits": load, "deterministic_limits": {}})
+
+    def test_fixed_work_cap_strings_are_reported_but_not_as_load(self):
+        for marker in ("native_straight_cap_search_budget_exhausted", "candidate_budget_exhausted",
+                       "candidate_or_total_anchor_budget_exhausted", "budget_exhausted"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, harness.DETERMINISTIC_LIMITS)
+                # Counted per distinct record, like a search: two decisions, one of them also kept as a copy.
+                decisions = [{"id": "a", "reason": marker}, {"id": "b", "reason": marker}]
+                report = {"decisions": decisions, "proposal": {"decisions": copy.deepcopy(decisions[:1])}}
+                self.assertEqual(self.hits(report), {"search_limits": {}, "deterministic_limits": {marker: 2}})
+
+    def test_clock_and_unknown_budget_strings_stay_load_dependent(self):
+        for marker in ("scene_span_search_budget_exhausted", "candidate_or_time_budget_exhausted",
+                       "native_topology_audit_budget_exhausted", "per_path_time_budget_exhausted",
+                       "a_future_search_budget_exhausted"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, harness.DETERMINISTIC_LIMITS)
+                self.assertEqual(self.hits({"step": {"reason": marker}}),
+                                 {"search_limits": {marker: 1}, "deterministic_limits": {}})
+
+    def test_clock_markers_are_read_in_the_shapes_the_converter_writes(self):
+        cases = (  # source_topology_audit: an item of the audit's reasons list
+                 ({"topology": {"status": "unavailable", "manual_review": False,
+                                "reasons": ["native_topology_audit_budget_exhausted"]}},
+                  "native_topology_audit_budget_exhausted"),
+                 # source_repair_stage keeps the amendment's ValueError as "<Name>: <message>"
+                 ({"attempts": [{"status": "rejected", "contact_refinements": [
+                     {"status": "not_applied", "reason": "ValueError: source_contacts_budget_exhausted"}]}]},
+                  "source_contacts_budget_exhausted"))
+        for report, marker in cases:
+            with self.subTest(marker=marker):
+                self.assertIn(marker, harness.LOAD_DEPENDENT_LIMITS)
+                self.assertEqual(self.hits(report), {"search_limits": {marker: 1}, "deterministic_limits": {}})
+        self.assertEqual(self.hits({"reasons": ["source_component_split"], "error": "RuntimeError('renderer failed')"}),
+                         {"search_limits": {}, "deterministic_limits": {}})
+
+    def test_markers_are_classified_in_exactly_one_table(self):
+        """Every budget marker a product module writes has a table entry; a new one must be classified."""
+        self.assertFalse(set(harness.DETERMINISTIC_LIMITS) & set(harness.LOAD_DEPENDENT_LIMITS))
+        written = {}
+        for path in sorted(harness.REPO.glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                        and node.value.endswith("budget_exhausted"):
+                    written.setdefault(node.value, path.name)
+        self.assertIn("native_topology_audit_budget_exhausted", written)
+        unclassified = {marker: module for marker, module in written.items()
+                        if marker not in harness.DETERMINISTIC_LIMITS and marker not in harness.LOAD_DEPENDENT_LIMITS}
+        self.assertEqual(unclassified, {})
+
+    def test_the_load_note_names_only_load_dependent_rows(self):
+        def row(name, load, deterministic=None):
+            record = {"suite": "s", "input": name, "status": "measured", "scored_output": "working_svg",
+                      "search_limits": load}
+            if deterministic is not None:
+                record["deterministic_limits"] = deterministic
+            return record
+        rows = [row("capped", {}, {"curve_refit_probe_cap": 1}),
+                row("clocked", {"curve_refit_wall_clock": 1}, {}),
+                row("older_harness", {"candidate_budget_exhausted": 1})]
+        self.assertEqual(harness.search_limit_note(rows),
+                         ["note: 1 of 3 measured rasters hit a converter search limit (curve_refit_wall_clock 1); "
+                          "their output can change with machine load: s/clocked"])
+        self.assertEqual(harness.search_limit_note(rows[:1] + rows[2:]), [])
+
+    def test_the_work_cap_line_names_the_rows_a_fixed_cap_stopped(self):
+        rows = [{"suite": "s", "input": "capped", "status": "measured", "scored_output": "working_svg",
+                 "search_limits": {}, "deterministic_limits": {"curve_refit_probe_cap": 1,
+                                                               "candidate_budget_exhausted": 2}},
+                {"suite": "s", "input": "clocked", "status": "measured", "scored_output": "working_svg",
+                 "search_limits": {"curve_refit_wall_clock": 1}, "deterministic_limits": {}},
+                {"suite": "s", "input": "older_harness", "status": "measured", "scored_output": "working_svg",
+                 "search_limits": {"candidate_budget_exhausted": 1}},
+                {"suite": "s", "input": "scored_empty", "status": "measured", "scored_output": "empty_output",
+                 "search_limits": {}, "deterministic_limits": {"curve_refit_probe_cap": 1}}]
+        self.assertEqual(harness.work_cap_note(rows),
+                         ["info: 1 of 3 measured rasters stopped at a fixed work cap, not a clock "
+                          "(candidate_budget_exhausted 1, curve_refit_probe_cap 1): s/capped"])
+        self.assertEqual(harness.work_cap_note(rows[1:]), [])
+
+
 class FidelityContractTests(unittest.TestCase):
     def test_real_summarize_counts_harness_placeholders_as_not_measured(self):
         try:
@@ -692,23 +876,95 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_search_limits_are_recorded_per_raster_and_named_in_the_report(self):
-        expected = {"contour_span_search_budget_exhausted": 1, "curve_refit_subset_search_cut_short": 1,
+        expected = {"contour_span_search_budget_exhausted": 1, "curve_refit_wall_clock": 1,
                     "search_budget_exhausted": 1, "timed_out": 1}
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "report.json").write_text(json.dumps(LIMITED_REPORT), encoding="utf-8")
-            self.assertEqual(harness.search_limit_hits(folder), expected)
+            self.assertEqual(harness.search_limit_hits(folder),
+                             {"search_limits": expected, "deterministic_limits": {}})
             (Path(folder) / "report.json").write_text("{", encoding="utf-8")
             self.assertIsNone(harness.search_limit_hits(folder))
         code, stdout, _ = self.main("--label", "lim", runner=FakeConverter(fail={"x01_dot_32px": "limited"}))
         self.assertEqual(code, 0)
         rows = self.read("lim", "rows.json")
         self.assertEqual([row["search_limits"] for row in rows], [expected, {}])
+        self.assertEqual([row["deterministic_limits"] for row in rows], [{}, {}])
         self.assertIn("note: 1 of 2 measured rasters hit a converter search limit", stdout)
         self.assertIn("standard/x01_dot_32px", stdout)
         code, stdout, _ = self.main("--label", "lim2", "--baseline", str(self.work / "runs" / "lim"),
                                     runner=FakeConverter())
         self.assertEqual(code, 0)
         self.assertIn("note: 1 paired rasters hit a converter search limit in at least one run", stdout)
+
+    def test_load_notes_name_only_load_dependent_rows(self):
+        code, stdout, _ = self.main("--label", "cap", runner=FakeConverter(reports={"x01_dot_32px": CAPPED_REPORT}))
+        self.assertEqual(code, 0)
+        rows = self.read("cap", "rows.json")
+        self.assertEqual([(row["search_limits"], row["deterministic_limits"]) for row in rows],
+                         [({}, {"curve_refit_probe_cap": 1, "native_straight_cap_search_budget_exhausted": 1}),
+                          ({}, {})])
+        self.assertNotIn("search limit", stdout, "a fixed work cap is not a load warning")
+        line = ("info: 1 of 2 measured rasters stopped at a fixed work cap, not a clock (curve_refit_probe_cap 1, "
+                "native_straight_cap_search_budget_exhausted 1): standard/x01_dot_32px")
+        self.assertIn(line, stdout.splitlines())
+        self.assertIn(line, (self.work / "runs" / "cap" / "summary.md").read_text(encoding="utf-8").splitlines())
+
+        # rows.json of an older harness listed every marker under search_limits.
+        old_rows = self.work / "runs" / "cap" / "rows.json"
+        rows[0]["search_limits"] = {"native_straight_cap_search_budget_exhausted": 1}
+        for row in rows:
+            row.pop("deterministic_limits")
+        old_rows.write_text(json.dumps(rows), encoding="utf-8")
+        code, stdout, _ = self.main("--label", "again", "--baseline", str(self.work / "runs" / "cap"),
+                                    runner=FakeConverter())
+        self.assertEqual(code, 0)
+        self.assertNotIn("search limit", stdout)
+
+        # Cap or clock, not told apart; without output_svg_sha256 the row cannot be tied to a cached conversion.
+        rows[1]["search_limits"] = {"curve_refit_subset_search_cut_short": 1}
+        old_rows.write_text(json.dumps(rows), encoding="utf-8")
+        code, stdout, _ = self.main("--label", "again2", "--baseline", str(self.work / "runs" / "cap"),
+                                    runner=FakeConverter())
+        self.assertEqual(code, 0)
+        note = next(line for line in stdout.splitlines() if "search limit" in line)
+        self.assertTrue(note.startswith("note: 1 paired rasters hit a converter search limit in at least one run"))
+        self.assertTrue(note.endswith(": standard/x02_box_32px"), note)
+
+    def test_an_older_baseline_marker_is_read_again_from_the_cached_report(self):
+        """rows.json of an older harness wrote curve_refit_subset_search_cut_short for a probe cap and a clock alike.
+
+        While the baseline's cache still holds the conversion a row measured,
+        its report.json decides; otherwise the old marker stays a load note.
+        """
+        reports = {"x01_dot_32px": CAPPED_REPORT, "x02_box_32px": LIMITED_REPORT}  # probe cap; 45 s clock
+        self.assertEqual(self.main("--label", "old", runner=FakeConverter(reports=reports))[0], 0)
+        baseline, cache = self.work / "runs" / "old", self.work / "cache"
+        rows = self.read("old", "rows.json")
+        for row in rows:  # as an older harness wrote them, with the hash benchmark_fidelity records
+            row["search_limits"] = {"curve_refit_subset_search_cut_short": 1}
+            row.pop("deterministic_limits")
+            row["output_svg_sha256"] = _sha(cache / row["cache_key"][:24] / "handoff_all_review" / "working.svg")
+        self.work = self.folder / "later"  # this run's own conversions hit no limit
+
+        def load_note(label, baseline_rows):
+            (baseline / "rows.json").write_text(json.dumps(baseline_rows), encoding="utf-8")
+            code, stdout, _ = self.main("--label", label, "--baseline", str(baseline), runner=FakeConverter())
+            self.assertEqual(code, 0)
+            self.assertEqual([row["search_limits"] for row in self.read(label, "rows.json")], [{}, {}])
+            return [line for line in stdout.splitlines() if "search limit" in line]
+
+        self.assertEqual(load_note("cached", rows),
+                         ["note: 1 paired rasters hit a converter search limit in at least one run, so a difference "
+                          "there can come from machine load rather than code: standard/x02_box_32px"])
+        for name, measured in (("another-output", "0" * 64), ("no-hash", None)):
+            with self.subTest(name):
+                changed = copy.deepcopy(rows)
+                changed[0].pop("output_svg_sha256")
+                if measured is not None:
+                    changed[0]["output_svg_sha256"] = measured
+                note = load_note(name, changed)
+                self.assertEqual(len(note), 1, note)
+                self.assertTrue(note[0].endswith(": standard/x01_dot_32px, standard/x02_box_32px"), note)
 
     def test_unexportable_output_is_scored_as_an_empty_output(self):
         code, stdout, _ = self.main("--label", "exp", runner=FakeConverter(fail={"x01_dot_32px": "unexportable"}))

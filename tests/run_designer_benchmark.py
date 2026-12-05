@@ -610,40 +610,235 @@ def _report_dicts(value):
             yield from _report_dicts(item)
 
 
-def search_limit_hits(result_dir):
-    """Searches the converter stopped at a time or count limit, from report.json: {marker: count}.
+# Limit markers in report.json, by what stopped the work.  Deterministic: a fixed
+# count cap stopped it, not a clock, so machine load did not shape that result;
+# recorded in the row field "deterministic_limits" and named in an info line, never
+# as a load warning.  Load-dependent: a wall clock, alone or under one reason
+# string shared with a count cap; recorded in "search_limits" and named in the
+# load notes.  Markers outside both tables count as load-dependent: any other
+# string ending in "budget_exhausted", any string starting with "wall_clock" (such
+# as a later stage's stop_reason or reason "wall_clock_budget") and any other
+# curve-refit stop reason ("curve_refit_stop:<reason>").  A string is read as a
+# value or as an item of a list value ("reasons": [...]); one kept as an
+# exception, "<Name>: <message>", is read by its message.
+#
+# Not visible here: clocks that stop work without writing any marker.  The
+# contour span search (gradient_contour_spans.propose_gradient_contour_spans)
+# stops proposing chunks and probing spans at its perf_counter deadline and then
+# reports no_economical_contour_span_candidate, no_safe_contour_span or a smaller
+# committed span set; the contact refinement loop of the source reconstruction
+# (source_repair_stage.attempt_source_repairs) stops at its 240 s clock without
+# setting search_budget_exhausted.  A raster without a load note can still carry
+# such a stop; neither path ran on any public ruler row.
+DETERMINISTIC_LIMITS = {
+    "curve_refit_probe_cap": "curve-refit block search, 24 probes (vector_cleanroom)",
+    "native_straight_cap_search_budget_exhausted": "24 straight-cap fit attempts, no clock (stroke_engine)",
+    "candidate_budget_exhausted": "16 gradient-to-solid candidates, no clock (source_flat_paint)",
+    "candidate_or_total_anchor_budget_exhausted": ("256 paths or 48000 anchors; its clock has its own reason "
+                                                   "(auto_prepare)"),
+    "budget_exhausted": "a supervised job's 16-candidate cap, no clock (execution_control)",
+}
+LOAD_DEPENDENT_LIMITS = {
+    "curve_refit_wall_clock": "curve-refit block search cut by its 45 s clock",
+    "curve_refit_subset_search_cut_short": ("rows.json of an older harness: curve-refit search left blocks, "
+                                            "cap and clock not told apart"),
+    "wall_clock_budget": "any other record whose stop_reason or reason is wall_clock_budget",
+    "timed_out": "a job or stage that ran out of time",
+    "search_budget_exhausted": "source reconstruction, 240 s; a true flag (source_repair_stage)",
+    "source_contacts_budget_exhausted": ("edge-contact amendment, the rest of 240 s or 30 s; a contact refinement "
+                                         "keeps it as \"ValueError: ...\" (source_edge_contacts)"),
+    "candidate_or_time_budget_exhausted": "light cleanup, 32 candidates or 20 s, one reason (source_light_cleanup)",
+    "scene_span_search_budget_exhausted": "8 probes or 45 s per scene, one reason (gradient_source_components)",
+    "contour_span_search_budget_exhausted": ("probes or seconds left by the scene allowance, one reason "
+                                             "(gradient_contour_spans)"),
+    "native_topology_audit_budget_exhausted": "topology audit, 20 s; an item of its reasons list (source_topology_audit)",
+    "per_path_time_budget_exhausted": "12 s per path (auto_prepare)",
+    "total_time_budget_exhausted": "180 s in total (auto_prepare)",
+}
+CURVE_REFIT_SEARCH_POLICY = "bounded_divide_and_keep_verified_blocks"
+CURVE_REFIT_MAX_PROBES = 24  # the converter's cap, for reports that do not record maximum_probes
+# The marker of each curve-refit stop reason; any other reason gives the load-dependent
+# marker "curve_refit_stop:<reason>".  "error" means the search loop itself raised; a
+# failure after the loop (the final revalidation) keeps the reason the loop stopped.
+CURVE_REFIT_STOP_MARKERS = {"search_space_exhausted": None, "error": None,
+                            "probe_cap": "curve_refit_probe_cap", "wall_clock_budget": "curve_refit_wall_clock"}
+# What rows.json of an older harness wrote for a curve-refit search that left blocks.
+LEGACY_CURVE_REFIT_MARKER = "curve_refit_subset_search_cut_short"
+_EXCEPTION_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*: ")
 
-    Several converter searches stop at a wall-clock budget, so on a busy
-    machine the same input can give a different output. A raster with hits
-    may differ between two runs because of timing rather than code. None when
-    the report cannot be read.
+
+def curve_refit_stop_reason(record):
+    """Why one curve-refit block search stopped: its stop_reason, or derived from an older report.
+
+    Older reports carry no stop_reason, but the loop ran while blocks were
+    pending, fewer than the cap's probes had run and its 45 s clock allowed,
+    so: no block left means search_space_exhausted; blocks left after the cap
+    means probe_cap; blocks left with fewer probes means wall_clock_budget.
+    None when the record cannot tell (no remaining_block_count).
+    """
+    reason = record.get("stop_reason")
+    if isinstance(reason, str):
+        return reason
+    remaining = record.get("remaining_block_count")
+    if isinstance(remaining, bool) or not isinstance(remaining, int):
+        return None
+    if remaining <= 0:
+        return "search_space_exhausted"
+    cap = record.get("maximum_probes")
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        cap = CURVE_REFIT_MAX_PROBES
+    attempts = record.get("attempts")
+    probes = len(attempts) if isinstance(attempts, list) else 0
+    return "probe_cap" if probes >= cap else "wall_clock_budget"
+
+
+def _record_strings(record, skip=()):
+    """The string values of one report record and the string items of its list values."""
+    for key, value in record.items():
+        if key not in skip:
+            for item in value if isinstance(value, list) else (value,):
+                if isinstance(item, str):
+                    yield item
+
+
+def _string_marker(text):
+    """The limit marker one report string names, or None."""
+    prefix = _EXCEPTION_PREFIX.match(text)
+    if prefix:  # "ValueError: source_contacts_budget_exhausted"
+        text = text[prefix.end():]
+    if text == "timed_out" or text.endswith("budget_exhausted") or text.startswith("wall_clock"):
+        return text
+    return None
+
+
+def _limit_markers(report):
+    """Counter of the limit markers of one report, before it is split by cause (see search_limit_hits)."""
+    hits, seen = Counter(), set()
+    for record in _report_dicts(report):
+        markers = set()
+        curve = record.get("policy") == CURVE_REFIT_SEARCH_POLICY
+        if curve:
+            reason = curve_refit_stop_reason(record)
+            if reason is not None:
+                markers.add(CURVE_REFIT_STOP_MARKERS.get(reason, "curve_refit_stop:" + reason))
+        if record.get("search_budget_exhausted") is True:
+            markers.add("search_budget_exhausted")
+        # A curve-refit search's own stop_reason was read above.
+        markers.update(map(_string_marker, _record_strings(record, ("stop_reason",) if curve else ())))
+        markers.discard(None)
+        if markers:
+            content = _sha256(_canonical(record))
+            for marker in markers:
+                if (marker, content) not in seen:  # else a copy of a record already counted
+                    seen.add((marker, content))
+                    hits[marker] += 1
+    return hits
+
+
+def search_limit_hits(result_dir):
+    """Work the converter stopped at a limit, from report.json, split by what stopped it.
+
+    {"search_limits": {marker: count}, "deterministic_limits": {marker: count}},
+    or None when the report cannot be read. "search_limits" holds the
+    load-dependent markers: work a wall clock may have stopped, so on a busy
+    machine the same input can give a different output. A fixed work cap
+    (DETERMINISTIC_LIMITS) stopped the work, not a clock, so machine load did
+    not shape that result; it goes to "deterministic_limits" and is not a load
+    warning.
+
+    Each count is the number of distinct records (canonical JSON) that carry
+    the marker, not the number of places it is written. The converter keeps
+    the curve-refit search twice in one report: the stage keeps it under
+    subset_fallback and the proposal keeps a deep copy under
+    transaction_subset_fallback. A copy is identical to its source wherever
+    it is kept, while two searches differ in their probe evidence (candidate
+    SVG hashes) and recorded machine time, and two skipped candidates differ
+    in their IDs; two records the report cannot tell apart count once. The
+    notes only use whether a raster has a marker.
     """
     try:
         report = json.loads((Path(result_dir) / "report.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    hits = Counter()
-    for record in _report_dicts(report):
-        if (record.get("policy") == "bounded_divide_and_keep_verified_blocks"
-                and isinstance(record.get("remaining_block_count"), int) and record["remaining_block_count"] > 0):
-            hits["curve_refit_subset_search_cut_short"] += 1
-        if record.get("search_budget_exhausted") is True:
-            hits["search_budget_exhausted"] += 1
-        for value in record.values():
-            if isinstance(value, str) and (value == "timed_out" or value.endswith("budget_exhausted")):
-                hits[value] += 1
-    return dict(sorted(hits.items()))
+    hits = _limit_markers(report)
+    return {"search_limits": {marker: count for marker, count in sorted(hits.items())
+                              if marker not in DETERMINISTIC_LIMITS},
+            "deterministic_limits": {marker: count for marker, count in sorted(hits.items())
+                                     if marker in DETERMINISTIC_LIMITS}}
+
+
+def load_dependent_limits(row):
+    """The load-dependent limit markers of a row.
+
+    New rows hold only those in "search_limits"; rows.json written by an older
+    harness also listed deterministic markers there, which are left out.
+    """
+    return {marker: count for marker, count in (row.get("search_limits") or {}).items()
+            if marker not in DETERMINISTIC_LIMITS}
+
+
+def _baseline_cache(baseline):
+    """The conversion cache of a baseline run (<work>/cache for <work>/runs/<label>/summary.json), or None."""
+    runs = Path(baseline["path"]).parent.parent
+    cache = runs.parent / "cache"
+    return cache if runs.name == "runs" and cache.is_dir() else None
+
+
+def baseline_load_limits(row, cache):
+    """The load-dependent limit markers of a baseline row.
+
+    rows.json written before the harness told the curve-refit probe cap from
+    its clock holds curve_refit_subset_search_cut_short for either. When the
+    row's conversion is still in the baseline's cache, with a current export
+    that is the very working.svg the row measured (output_svg_sha256), that
+    conversion's report.json is read again with the current rules. Otherwise
+    the marker stays, conservatively, load-dependent.
+    """
+    limits = load_dependent_limits(row)
+    key, measured = row.get("cache_key"), row.get("output_svg_sha256")
+    if (LEGACY_CURVE_REFIT_MARKER not in limits or cache is None
+            or not (isinstance(key, str) and key and isinstance(measured, str))):
+        return limits
+    entry = Path(cache) / key[:24]
+    result, export = cached_result(entry), entry / EXPORT_DIR
+    try:
+        same = (result is not None and _export_current(export, result)
+                and _file_sha256(export / "working.svg") == measured)
+    except OSError:
+        same = False
+    hits = search_limit_hits(result) if same else None
+    return limits if hits is None else hits["search_limits"]
 
 
 def search_limit_note(rows):
-    """One note naming the measured rasters whose conversion hit a search limit (none when no raster did)."""
+    """One note naming the measured rasters that hit a load-dependent search limit (none when no raster did).
+
+    A deterministic limit (row field "deterministic_limits") is a count cap,
+    not a clock, so it is not named here; work_cap_note names it.
+    """
     real = [row for row in rows if _row_class(row) == "real"]
-    hit = [row for row in real if row.get("search_limits")]
+    hit = [row for row in real if load_dependent_limits(row)]
     if not hit:
         return []
-    markers = Counter(marker for row in hit for marker in row["search_limits"])
+    markers = Counter(marker for row in hit for marker in load_dependent_limits(row))
     return [f"note: {len(hit)} of {len(real)} measured rasters hit a converter search limit ({_counts(markers)}); "
             f"their output can change with machine load: {_examples([_raster_name(row) for row in hit])}"]
+
+
+def work_cap_note(rows):
+    """One info line naming the measured rasters a fixed work cap stopped (none when no raster was).
+
+    Not a load warning: a count cap, not a clock, decided where that work
+    stopped, so the row field "deterministic_limits" is shown apart from the
+    load notes.
+    """
+    real = [row for row in rows if _row_class(row) == "real"]
+    hit = [row for row in real if row.get("deterministic_limits")]
+    if not hit:
+        return []
+    markers = Counter(marker for row in hit for marker in row["deterministic_limits"])
+    return [f"info: {len(hit)} of {len(real)} measured rasters stopped at a fixed work cap, not a clock "
+            f"({_counts(markers)}): {_examples([_raster_name(row) for row in hit])}"]
 
 
 def _text(value):
@@ -1008,7 +1203,9 @@ def compare_with_baseline(rows, baseline, fidelity, current):
     if output_one_side:
         notes.append(f"note: {len(output_one_side)} rasters have a converter output in one run only and are "
                      f"scored as empty outputs in the other: {_examples(output_one_side)}")
-    limited = [key for key in paired if now[key].get("search_limits") or before[key].get("search_limits")]
+    cache = _baseline_cache(baseline)
+    limited = [key for key in paired
+               if load_dependent_limits(now[key]) or baseline_load_limits(before[key], cache)]
     if limited:
         notes.append(f"note: {len(limited)} paired rasters hit a converter search limit in at least one run, so a "
                      f"difference there can come from machine load rather than code: {_examples(limited)}")
@@ -1129,9 +1326,9 @@ def _failure_notes(failures):
     return "\n".join(lines)
 
 
-def _report_text(warnings, comparison, table, notes):
+def _report_text(warnings, comparison, table, notes, info=()):
     blocks = []
-    lines = [*warnings, *(comparison["notes"] if comparison else [])]
+    lines = [*warnings, *(comparison["notes"] if comparison else []), *info]
     if lines:
         blocks.append("\n".join(lines))
     blocks.append(table)
@@ -1243,7 +1440,9 @@ def run(options, *, generator=None, fidelity=None, runner=None, repo=REPO, proce
             else:
                 identity["scored_output"] = "working_svg"
             if outcome["status"] in ("cached", "converted"):
-                identity["search_limits"] = search_limit_hits(cached_result(cache / item["key"][:24]))
+                limits = search_limit_hits(cached_result(cache / item["key"][:24])) or {}
+                identity["search_limits"] = limits.get("search_limits")
+                identity["deterministic_limits"] = limits.get("deterministic_limits")
             working = (export["working_svg"] if identity["scored_output"] == "working_svg"
                        else write_empty_output(empty_dir, item["width"], item["height"]))
             positions.append(position)
@@ -1288,7 +1487,7 @@ def run(options, *, generator=None, fidelity=None, runner=None, repo=REPO, proce
     comparison = compare_with_baseline(rows, baseline, fidelity, current) if baseline is not None else None
     table = fidelity.format_table(summary, comparison["baseline"] if comparison else None).rstrip("\n")
     report = _report_text(coverage_warning(rows) + search_limit_note(rows), comparison, table,
-                          _failure_notes(failures))
+                          _failure_notes(failures), work_cap_note(rows))
     classes = Counter(_row_class(row) for row in rows)
     if failures["evaluation_errors"]:
         exit_code = EXIT_EVALUATION_ERROR
