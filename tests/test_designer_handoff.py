@@ -420,6 +420,76 @@ class DesignerHandoffTests(unittest.TestCase):
             "selection_structure"]["lifted_scene_containers"]
         self.assertEqual([item["id"] for item in lifted], ["outer", "inner"])
 
+    def test_object_group_holding_the_whole_scene_stays_a_unit(self):
+        # The scene graph can make one object group of a small mark; that group
+        # owns the decision and must survive while the plain wrapper goes.
+        inkscape = 'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"'
+        bodies = {
+            "wrapped": (f'<g id="scene-graph-root" data-scene-graph-version="beta3-0.1"><g id="object-mark" {inkscape} '
+                        'inkscape:label="mark" data-group-kind="layered-object"><path id="ring" '
+                        'd="M40 40L60 40L60 60L40 60ZM45 45L45 55L55 55L55 45Z" fill="#245937" fill-rule="evenodd"/>'
+                        '<path id="core" d="M47 47L53 47L53 53L47 53Z" fill="#d3a431"/></g></g>', ["scene-graph-root"]),
+            "bare": ('<g id="object-mark" fill="#245937"><circle id="a" cx="50" cy="50" r="30"/>'
+                     '<circle id="b" cx="50" cy="50" r="12" fill="#fff"/></g>', []),
+        }
+        for name, (body, lifted_ids) in bodies.items():
+            for action in ("keep", "review", "redraw"):
+                with self.subTest(case=name, action=action):
+                    manifest = self.write(body)
+                    self.assertEqual([item["id"] for item in manifest["objects"]], ["object-mark"])
+                    result = self.export({"object-mark": action}, manifest)
+                    working = self.parse(result, "working_svg")
+                    self.assertTrue(any(item.get("id") == "object-mark" for item in working))
+                    self.assertEqual(self.render(self.source, "source.png"),
+                                     self.render(result["files"]["working_svg"], "working.png"))
+                    accepted = self.parse(result, "accepted_svg")
+                    kept = [item.get("id") for item in accepted.iter() if item.get("id") == "object-mark"]
+                    self.assertEqual(kept, ["object-mark"] if action == "keep" else [])
+                    structure = json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))[
+                        "selection_structure"]
+                    self.assertEqual([item["id"] for item in structure["lifted_scene_containers"]], lifted_ids)
+                    self.assertTrue(structure["every_unit_is_top_level"])
+
+    def test_wrapper_is_kept_when_children_could_resolve_differently(self):
+        cases = {
+            "font-relative stroke width": ('<g id="wrap" fill="none" stroke="#245937" stroke-width="0.25em">'
+                                           '<rect id="a" x="15" y="15" width="30" height="30" font-size="40"/>'
+                                           '<rect id="b" x="60" y="15" width="30" height="30"/></g>'),
+            "child style": ('<g id="wrap" fill="#164d34"><rect id="a" width="40" height="40" style="opacity:0.9"/>'
+                            '<rect id="b" x="50" width="40" height="40"/></g>'),
+            "svg-prefixed child paint": (f'<g id="wrap" fill="#164d34"><rect id="a" xmlns:svg="{SVG}" width="40" '
+                                         'height="40" svg:fill="#cc0000"/><rect id="b" x="50" width="40" height="40"/></g>'),
+            "inherit on a non-inherited property": ('<g id="wrap"><rect id="a" width="40" height="40" '
+                                                    'vector-effect="inherit"/><rect id="b" x="50" width="40" height="40"/></g>'),
+            "currentColor paint": ('<g id="wrap" fill="currentColor" color="#164d34"><rect id="a" width="40" height="40"/>'
+                                   '<rect id="b" x="50" width="40" height="40"/></g>'),
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                manifest = self.write(body)
+                result = self.export({"a": "keep", "b": "keep"}, manifest)
+                for key in ("working_svg", "accepted_svg", "draft_svg"):
+                    tree = self.parse(result, key)  # well-formed XML
+                    self.assertTrue(any(item.get("id") == "wrap" for item in tree.iter()), key)
+                self.assertEqual(self.render(self.source, "source.png"),
+                                 self.render(result["files"]["working_svg"], "working.png"))
+                structure = json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))[
+                    "selection_structure"]
+                self.assertEqual(structure["lifted_scene_containers"], [])
+
+    def test_lift_record_lists_only_paint_that_reached_a_child(self):
+        manifest = self.write('<g id="wrap" fill="#164d34" data-paint-role-fill="accent-1">'
+                              '<rect id="a" width="40" height="40" fill="#ff0000"/>'
+                              '<rect id="b" x="50" width="40" height="40" fill="#0000ff"/></g>')
+        result = self.export({"a": "review", "b": "review"}, manifest)
+        ids = {item.get("id"): item for item in self.parse(result, "working_svg").iter() if item.get("id")}
+        self.assertNotIn("wrap", ids)
+        self.assertEqual([ids[name].get("data-paint-role-fill") for name in ("a", "b")], [None, None])
+        record = json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))[
+            "selection_structure"]["lifted_scene_containers"][0]
+        self.assertEqual((record["copied_paint_attributes"], record["carried_paint_roles"]), ([], []))
+        self.assertEqual(record["dropped_attributes"], ["data-paint-role-fill", "fill", "id"])
+
     def test_unsupported_root_effects_and_active_metadata_are_rejected(self):
         for attr in ('transform="translate(3,4)"', 'style="opacity:0.5"', 'display="none"'):
             with self.subTest(attr=attr), self.assertRaises(ValueError):

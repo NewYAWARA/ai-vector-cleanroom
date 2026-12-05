@@ -132,8 +132,8 @@
     },
     {
       "path": "designer_handoff.py",
-      "sha256": "CF7695F16024E90C035031F08A855073259C20EC5849B39074B95EBCAAAC8B32",
-      "size": 40828
+      "sha256": "02FA5B102F4417C0CD5563BCC824673784F34F3EF7950ED808B8D0F4134DD548",
+      "size": 42818
     },
     {
       "path": "designer_ops_audit.py",
@@ -232,8 +232,8 @@
     },
     {
       "path": "handoff_service.py",
-      "sha256": "53AB1F62B010C6C9BC8DA6C5C58700AAE713A41CF6C20E1D50050EB7FACC31B3",
-      "size": 10664
+      "sha256": "CCE193196382F1EC1FD7619D597595E6E5CA7D75E44ED0D1F526EF9302F4BBC2",
+      "size": 10727
     },
     {
       "path": "install_deps.bat",
@@ -602,8 +602,8 @@
     },
     {
       "path": "tests/test_designer_handoff.py",
-      "sha256": "1A719AEC4F0704B360762D86D55B0F7851637AF711793447253386D66554FF6B",
-      "size": 28961
+      "sha256": "1ECEAC1A99B28BEABE840353A4676476CC96D6DD1B7A05A4609D3E776E2E0EDB",
+      "size": 34444
     },
     {
       "path": "tests/test_designer_ops_audit.py",
@@ -707,8 +707,8 @@
     },
     {
       "path": "tests/test_handoff_service.py",
-      "sha256": "2AA2A894A79389B0240790E49832C6CD93447BF046504EEBC635D02081EF8D8F",
-      "size": 15289
+      "sha256": "C2DA9EB2FCA6CB11C1B8F79FEBD235358C20CE02EC73F478E6106258CB049DD2",
+      "size": 17307
     },
     {
       "path": "tests/test_job_worker.py",

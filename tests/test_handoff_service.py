@@ -109,6 +109,32 @@ class HandoffServiceTests(unittest.TestCase):
             self.assertIn("清理後參考圖", reference.get("{http://www.inkscape.org/namespaces/inkscape}label"))
         self.assertEqual(hashlib.sha256(self.svg.read_bytes()).hexdigest(), before)
 
+    def test_instructions_send_the_designer_to_the_row_that_holds_the_reference(self):
+        # Splicing out a whole-scene wrapper puts every object row above the reference,
+        # so the text has to name the bottom row, and that has to hold with or without a wrapper.
+        wrapped = (self.original.replace('viewBox="0 0 100 100">', 'viewBox="0 0 100 100"><g id="scene-graph-root">')
+                   .replace("</svg>", "</g></svg>"))
+        not_drawn = {"desc", "title", "defs", "metadata", "style", "namedview"}
+        for name, text, lifted in (("flat", self.original, []), ("wrapped", wrapped, ["scene-graph-root"])):
+            with self.subTest(name):
+                self.svg.write_text(text, encoding="utf-8")
+                (self.folder / service.STATE_NAME).unlink(missing_ok=True)
+                manifest = build_handoff_manifest(self.svg)
+                result = service.export_package(self.output, {
+                    "result": self.folder.name, "svg_sha256": manifest["svg_sha256"], "revision": None,
+                    "decisions": {item["id"]: "review" for item in manifest["objects"]}})
+                package = self.output / result["files"][0]["url"].removeprefix("/output/")
+                with zipfile.ZipFile(package) as archive:
+                    self.assertIn("最下面一列", archive.read("OPEN_IN_ILLUSTRATOR.txt").decode("utf-8"))
+                    handoff = json.loads(archive.read("handoff.json"))
+                    self.assertEqual([item["id"] for item in handoff["selection_structure"]["lifted_scene_containers"]],
+                                     lifted)
+                    for svg_name in ("working.svg", "draft.svg"):
+                        rows = [child for child in ET.fromstring(archive.read(svg_name))
+                                if child.tag.rsplit("}", 1)[-1] not in not_drawn]
+                        self.assertGreater(len(rows), 1)
+                        self.assertEqual(rows[0].get("data-handoff-role"), "raster-reference", svg_name)
+
     def test_revision_is_required_and_stale_tab_cannot_unlock_saved_keep(self):
         missing = {key: value for key, value in self.payload.items() if key != "revision"}
         with self.assertRaises(service.HandoffConflict):

@@ -197,7 +197,8 @@ def _export_package_locked(output_root: Path, payload: dict):
         f"working.svg 的{reference_label}預設隱藏，需要比對時再顯示並鎖定；交人工區域也仍保留原候選。\n"
         f"想照原圖重描：開啟 draft.svg，內含對位的{reference_label}及人工標記。\n"
         "accepted.svg 只含你已採用的物件；有待確認或待重畫物件時，它是不完整的向量底稿。\n"
-        f"請在 Illustrator 圖層面板檢查並鎖定{reference_label}，依 handoff.json 的清單完成剩餘部位。\n"
+        f"{reference_label}放在最底層，也就是 Illustrator 圖層面板最下面一列；"
+        f"請在那裡檢查並鎖定，依 handoff.json 的清單完成剩餘部位。\n"
         "候選保留既有向量的堆疊與曲線；群組是目前可辨認的編輯單位，未承諾恢復原作者語意。\n"
         "瀏覽器預覽不等於 Illustrator 匯入驗收；請確認漸層、透明度、孔洞與堆疊。\n"
         "working.svg 和 draft.svg 都含嵌入點陣參考，並非純向量完稿；最後移除參考／標記、完成設計檢查，再另存 .ai。\n",

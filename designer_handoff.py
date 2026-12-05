@@ -543,6 +543,31 @@ _INHERITED_PAINT = frozenset({
     "stroke-dashoffset", "clip-rule", "color", "paint-order", "shape-rendering"})
 _CONTAINER_ANNOTATIONS = frozenset({"id", "{" + INK + "}label", "{" + INK + "}groupmode"})
 _INHERITING_KEYWORDS = frozenset({"inherit", "unset", "revert", "revert-layer"})
+# Only context-free values may be copied: plain colours, numbers, px/% lengths,
+# keywords and a local url(). Font-relative lengths, currentColor, other CSS
+# functions and !important would resolve differently on the children.
+_PLAIN_PAINT_VALUE = re.compile(r"(?:url\(#[^\s()'\"]+\)\s*)?[#%.,\s\w-]*")
+_FONT_RELATIVE = re.compile(r"\d(?:em|ex|ch|ic|cap|lh|rlh|rem)\b", re.I)
+
+
+def _context_free(value):
+    text = value.strip()
+    return (bool(_PLAIN_PAINT_VALUE.fullmatch(text)) and not _FONT_RELATIVE.search(text)
+            and text.lower() not in _INHERITING_KEYWORDS | {"initial", "currentcolor"})
+
+
+def _child_depends_on_parent(child, copied):
+    """True when moving the child to a new parent could change a computed value."""
+    for key, value in child.attrib.items():
+        if key.startswith("{" + SVG + "}") or _local(key) == "style":
+            return True  # CSS declarations and svg:-prefixed attributes are not analysed
+        if key.startswith("{") or key.startswith("data-") or key == "id":
+            continue  # annotations, not properties
+        if _css_value(value) in _INHERITING_KEYWORDS:
+            return True  # any property, inherited or not, would inherit from the root instead
+        if key == "color" and "color" in copied and _css_value(value) == "currentcolor":
+            return True
+    return False
 
 
 def _lift_scene_containers(root):
@@ -555,11 +580,11 @@ def _lift_scene_containers(root):
     no single object can be selected without ungrouping or isolation first.
     The container has no rendering role: its children move into the root at
     its position, so the document and paint order of every drawable is
-    unchanged. Inherited paint properties are copied onto direct children that
-    do not set them. A container with any other attribute (opacity, transform,
-    clip-path, mask, filter, style, class, display, ...) is kept, as is one
-    whose children defer to it through inherit/unset; object groups inside it
-    are never touched.
+    unchanged. Context-free inherited paint is copied onto direct children that
+    do not set it. A container is kept when it carries any other attribute
+    (opacity, transform, clip-path, mask, filter, style, class, display, ...),
+    when a child's values could depend on it (inherit, style, ...), and when it
+    is itself an object-* handoff unit; object groups are never touched.
     """
     lifted = []
     for _ in range(8):
@@ -569,42 +594,44 @@ def _lift_scene_containers(root):
         container = next((child for child in root if _local(child.tag) == "g" and scene
                           and {id(element) for element in scene} <= {id(item) for item in child.iter()}),
                          None)
-        if container is None or (container.text or "").strip():
-            break
-        copied, annotations, blocking = {}, [], []
+        if (container is None or (container.text or "").strip()
+                or (container.get("id") or "").startswith("object-")):
+            break  # object-* groups own handoff units (_units); decisions refer to their ids
+        copied, blocking = {}, []
         for key, value in container.attrib.items():
             if key in _CONTAINER_ANNOTATIONS or (not key.startswith("{") and key.startswith("data-")):
-                annotations.append(key)
-            elif key in _INHERITED_PAINT:
+                continue
+            if key in _INHERITED_PAINT and _context_free(value):
                 copied[key] = value
             else:
                 blocking.append(key)
         children = list(container)
-        if blocking or any(_css_value(source.get(key, "")) in _INHERITING_KEYWORDS
-                           for child in children for source in (child.attrib, _style(child))
-                           for key in copied):
+        if blocking or any(_child_depends_on_parent(child, copied) for child in children):
             break
         # A paint-role annotation travels with the paint it describes, as on the
         # leaves of a flattened scene graph; children with their own paint keep theirs.
-        roles = {key: container.get("data-paint-role-" + key) for key in copied
-                 if container.get("data-paint-role-" + key) is not None}
+        copied_to, carried = set(), set()
         for child in children:
             for key, value in copied.items():
-                if key not in child.attrib:
-                    child.set(key, value)
-                    if key in roles:
-                        child.attrib.setdefault("data-paint-role-" + key, roles[key])
+                if key in child.attrib:
+                    continue
+                child.set(key, value)
+                copied_to.add(key)
+                role_key = "data-paint-role-" + key
+                if container.get(role_key) is not None and role_key not in child.attrib:
+                    child.set(role_key, container.get(role_key))
+                    carried.add(role_key)
         position = list(root).index(container)
         root.remove(container)
         for offset, child in enumerate(children):
             root.insert(position + offset, child)
         if children and container.tail and not children[-1].tail:
             children[-1].tail = container.tail
-        carried = {"data-paint-role-" + key for key in roles}
         lifted.append({"id": container.get("id"), "children": len(children),
-                       "copied_paint_attributes": sorted(copied),
+                       "copied_paint_attributes": sorted(copied_to),
                        "carried_paint_roles": sorted(carried),
-                       "dropped_annotations": sorted(_local(key) for key in annotations if key not in carried)})
+                       "dropped_attributes": sorted(_local(key) for key in container.attrib
+                                                    if key not in copied_to and key not in carried)})
     return lifted
 
 
@@ -645,9 +672,20 @@ def export_handoff(svg_path, source_png, decisions, output_dir, *, expected_sha2
         raise ValueError("Handoff outputs must not overwrite the source SVG or reference PNG")
     # Units, decisions and hints above were computed on the unchanged input.
     # Only the exported trees lose a whole-scene wrapper, so a click in the
-    # editor reaches the same unit the handoff page lists.
-    lifted_containers = _lift_scene_containers(root)
-    lifted_parents = {child: parent for parent in root.iter() for child in parent}
+    # editor reaches the same unit the handoff page lists. If lifting would
+    # change any unit or its members, the input structure is exported as is.
+    def unit_signature(tree, tree_parents):
+        return [(owner.get("id"), [member.get("id") for member in members])
+                for owner, members in _units(tree, tree_parents)]
+
+    lifted = copy.deepcopy(root)
+    lifted_containers = _lift_scene_containers(lifted)
+    lifted_parents = {child: parent for parent in lifted.iter() for child in parent}
+    if unit_signature(lifted, lifted_parents) == unit_signature(root, parents):
+        root = lifted
+    else:
+        lifted_containers = []
+        lifted_parents = parents
     every_unit_top_level = all(lifted_parents.get(owner) is root
                                for owner, _members in _units(root, lifted_parents))
     accepted = copy.deepcopy(root)
