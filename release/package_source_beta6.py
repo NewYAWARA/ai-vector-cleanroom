@@ -196,6 +196,7 @@ TEST_FILES = (
     "tests/test_gradient_preview_painter.py",
     "tests/test_gradient_reconstruction.py",
     "tests/test_gradient_reconstruction_stage.py",
+    "tests/test_interior_core_paint.py",
     "tests/test_job_worker.py",
     "tests/test_paint_resource_summary.py",
     "tests/test_paint_roles.py",

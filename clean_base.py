@@ -2100,6 +2100,8 @@ def _recover_unowned_gradient_residuals(entries, labels, visible, gradient_regio
             raise ValueError("gradient residual provenance shape mismatch")
         residual &= ~preexisting
     emitted = {entry["color"] for entry in entries}
+    # A repainted path still covers the pixels of the paint it was traced as.
+    emitted |= {entry["traced_color"] for entry in entries if "traced_color" in entry}
     recovered, pixels, unrelated_fragments = [], 0, 0
     for raw_index in np.unique(labels[residual]):
         index = int(raw_index)
@@ -2265,6 +2267,134 @@ def _iter_svg_paths(raw):
         tm = re.search(r'transform="translate\(([-\d.]+),([-\d.]+)\)"', tag)
         tx, ty = (float(tm.group(1)), float(tm.group(2))) if tm else (0.0, 0.0)
         yield dm.group(1), fm.group(1), tx, ty
+
+
+def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, height, *,
+                          protected=(), evidence_ratio=0.6, min_interior_px=4,
+                          max_protected_share=0.10):
+    """Return {path ordinal: palette index} for paths whose own interior
+    pixels decisively prefer another paint than their traced fill.
+
+    VTracer reports one mean colour per traced cluster.  For a thin or small
+    object that mean includes the antialias rim, so the RGB-nearest paint can
+    be a lighter ramp paint that is absent from the object itself, and two
+    identical objects end up with different paints depending on incidental
+    antialiasing.  The evidence here is the path's own visible interior: its
+    crisp mask eroded by one pixel, which drops the rim.  The candidate paint
+    is the one nearest the interior's mean colour, and the path is repainted
+    only when the interior pixels are on average at most ``evidence_ratio``
+    times as far from the candidate as from the traced paint.  Comparing pixel
+    by pixel, not only the mean, is what keeps dithers and halftones: their
+    pixels sit far from every single paint, so neither paint wins and the
+    averaged paint the tracer reported stays.  Geometry, stacking and opacity
+    never change: protected indices (gradient placeholders and light-overlay
+    paints) are never left or chosen, and only a paint with the same opacity
+    can be chosen.
+    """
+    import resvg_py
+
+    paths = list(paths)
+    audit = {"policy": "own_interior_pixelwise_snap",
+             "evidence_ratio": evidence_ratio, "min_interior_px": min_interior_px,
+             "paths": len(paths), "repainted_paths": 0, "kept_small_interior": 0,
+             "kept_protected": 0, "kept_indecisive": 0, "records": []}
+    if not paths or len(paths) >= 0xFFFFFF:
+        return {}, audit
+    width, height = int(width), int(height)
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
+             f'height="{height}" viewBox="0 0 {width} {height}" '
+             'shape-rendering="crispEdges">']
+    for ordinal, (d, _fill, tx, ty) in enumerate(paths, start=1):
+        parts.append(f'<path d="{xml_escape(d)}" transform="translate({tx},{ty})" '
+                     f'fill="#{ordinal:06x}"/>')
+    parts.append("</svg>")
+    png = resvg_py.svg_to_bytes(svg_string="".join(parts), width=width, height=height,
+                                skip_system_fonts=True, log_information=False,
+                                shape_rendering="crisp_edges")
+    rgba = np.asarray(Image.open(io.BytesIO(bytes(png))).convert("RGBA"))
+    ids = (rgba[:, :, 0].astype(np.int64) << 16 | rgba[:, :, 1].astype(np.int64) << 8
+           | rgba[:, :, 2].astype(np.int64))
+    ids[rgba[:, :, 3] < 255] = 0
+    # Later paths paint over earlier ones, so this map is each path's visible
+    # area; a pixel is interior when its whole 3x3 neighbourhood is the same.
+    padded = np.pad(ids, 1, constant_values=0)
+    interior = ids > 0
+    for dy in range(3):
+        for dx in range(3):
+            interior &= padded[dy:dy + height, dx:dx + width] == ids
+    count = len(paths) + 1
+    # Paths that mostly cover removed background keep their traced paint.
+    whole = np.bincount(ids[interior], minlength=count)
+    labels = np.asarray(lab_trace)
+    interior &= labels >= 0
+    totals = np.bincount(ids[interior], minlength=count)
+    protected = {int(index) for index in protected}
+    guarded = interior & np.isin(labels, sorted(protected))
+    guarded_counts = np.bincount(ids[guarded], minlength=count)
+    usable = interior & ~guarded
+    usable_ids = ids[usable]
+    usable_counts = np.bincount(usable_ids, minlength=count)
+    source = np.asarray(den)[usable].astype(np.float64)
+    sums = np.stack([np.bincount(usable_ids, weights=source[:, channel], minlength=count)
+                     for channel in range(3)], axis=1)
+    pal = np.asarray(pal_rgb, dtype=np.float64).reshape(-1, 3)
+    opacity = [float(value) for value in pal_opacity]
+    opacity += [1.0] * max(0, len(pal) - len(opacity))
+    candidates = {}
+    for ordinal, (_d, fill, _tx, _ty) in enumerate(paths, start=1):
+        rgb = np.asarray([int(fill[i:i + 2], 16) for i in (1, 3, 5)], dtype=np.float64)
+        snap = int(((pal - rgb) ** 2).sum(1).argmin())
+        if (int(usable_counts[ordinal]) < min_interior_px
+                or 2 * int(totals[ordinal]) < int(whole[ordinal])):
+            audit["kept_small_interior"] += 1
+            continue
+        if snap in protected or guarded_counts[ordinal] > max_protected_share * totals[ordinal]:
+            audit["kept_protected"] += 1
+            continue
+        mean = sums[ordinal] / usable_counts[ordinal]
+        distance = np.sqrt(((pal - mean) ** 2).sum(1))
+        allowed = [index for index in range(len(pal)) if index not in protected
+                   and abs(opacity[index] - opacity[snap]) <= 1e-6]
+        target = min(allowed, key=lambda index: (distance[index], index))
+        if target != snap:
+            candidates[ordinal] = (fill, snap, target, mean)
+    result = {}
+    if not candidates:
+        return result, audit
+    # Mean distance of each candidate's interior pixels to both paints.
+    picked = np.zeros(count, dtype=bool)
+    snap_rgb = np.zeros((count, 3))
+    target_rgb = np.zeros((count, 3))
+    for ordinal, (_fill, snap, target, _mean) in candidates.items():
+        picked[ordinal] = True
+        snap_rgb[ordinal] = pal[snap]
+        target_rgb[ordinal] = pal[target]
+    mask = picked[usable_ids]
+    pixel_ids = usable_ids[mask]
+    pixels = source[mask]
+    to_target = np.bincount(pixel_ids, minlength=count, weights=np.sqrt(
+        ((pixels - target_rgb[pixel_ids]) ** 2).sum(1)))
+    to_snap = np.bincount(pixel_ids, minlength=count, weights=np.sqrt(
+        ((pixels - snap_rgb[pixel_ids]) ** 2).sum(1)))
+    for ordinal in sorted(candidates):
+        fill, snap, target, mean = candidates[ordinal]
+        if to_target[ordinal] > evidence_ratio * to_snap[ordinal]:
+            audit["kept_indecisive"] += 1
+            continue
+        result[ordinal - 1] = target
+        pixels_here = int(usable_counts[ordinal])
+        audit["records"].append({
+            "vtracer_fill": fill.lower(),
+            "traced_paint": "#{:02x}{:02x}{:02x}".format(*(int(v) for v in pal[snap])),
+            "interior_mean": "#{:02x}{:02x}{:02x}".format(
+                *(int(round(v)) for v in np.clip(mean, 0, 255))),
+            "paint": "#{:02x}{:02x}{:02x}".format(*(int(v) for v in pal[target])),
+            "interior_pixels": pixels_here,
+            "pixel_distance_to_traced_paint": round(float(to_snap[ordinal]) / pixels_here, 2),
+            "pixel_distance_to_paint": round(float(to_target[ordinal]) / pixels_here, 2),
+        })
+    audit["repainted_paths"] = len(result)
+    return result, audit
 
 
 def _erode_boolean_mask(mask, iterations=1):
@@ -3286,10 +3416,34 @@ def build_clean_base(src, dst, forced_colors=0, white_threshold=220,
                    key=lambda i: (pal_rgb[i][0] - r) ** 2 + (pal_rgb[i][1] - g) ** 2
                                  + (pal_rgb[i][2] - b) ** 2)
 
+    # A traced fill is the mean of a whole cluster, antialias rim included, so
+    # a thin object can snap to a lighter ramp paint it does not contain.  Let
+    # each path's own interior choose its paint when the evidence is decisive.
+    # Paint only: geometry and stacking stay exactly as traced.  Paths of
+    # light-overlay paints are rebuilt separately below, so never move a path
+    # into or out of one (its merged antialias pixels would be lost).
+    raw_paths = list(_iter_svg_paths(raw))
+    interior_paint = {}
+    lab_trace = np.asarray(lab_all, dtype=np.int32).copy()
+    for index, region in grad_by_idx.items():
+        lab_trace[np.asarray(region["mask"], dtype=bool)] = int(index)
+    lab_trace[~np.asarray(vis_fill, dtype=bool)] = -1
+    try:
+        interior_paint, interior_paint_audit = _interior_core_paints(
+            raw_paths, den, lab_trace, pal_rgb, pal_opacity, W, H,
+            protected=set(grad_by_idx) | set(light_overlay_entries))
+    except (OSError, ValueError, RuntimeError) as exc:
+        interior_paint = {}
+        interior_paint_audit = {"policy": "own_interior_pixelwise_snap",
+                                "status": "skipped_error",
+                                "error": f"{type(exc).__name__}: {exc}"[:240]}
+    if isinstance(palette_audit, dict):
+        palette_audit["interior_core_paint"] = interior_paint_audit
+
     # Parse every path, preserving vtracer's stacking order (bottom to top).
     entries = []
     trace_background_paths_removed = 0
-    for d, fill, tx, ty in _iter_svg_paths(raw):
+    for path_ordinal, (d, fill, tx, ty) in enumerate(raw_paths):
         raw_rgb = tuple(int(fill[i:i + 2], 16) for i in (1, 3, 5))
         try:
             subs = _parse_subpaths(d)
@@ -3308,15 +3462,21 @@ def build_clean_base(src, dst, forced_colors=0, white_threshold=220,
                         or covers_canvas):
                     trace_background_paths_removed += 1
                     continue
-            ci = nearest_idx(fill.lower())
+            traced = nearest_idx(fill.lower())
+            ci = interior_paint.get(path_ordinal, traced)
             if ci in light_overlay_entries:
                 continue
             entries.append({"color": ci, "subs": subs})
         except Exception:
-            ci = nearest_idx(fill.lower())
+            traced = nearest_idx(fill.lower())
+            ci = interior_paint.get(path_ordinal, traced)
             if ci in light_overlay_entries:
                 continue
             entries.append({"color": ci, "raw": _bake_translate(d, tx, ty)})
+        if ci != traced:
+            # Ink accounting is about covered pixels: the repainted path still
+            # covers exactly the pixels it was traced from.
+            entries[-1]["traced_color"] = traced
 
     recovered_light_paths = 0
     for ci in sorted(light_overlay_entries,
@@ -3781,6 +3941,9 @@ def build_clean_base(src, dst, forced_colors=0, white_threshold=220,
             vis_guard &= ~g["mask"]
     if min(W, H) >= 8 and vis_guard.any():
         emitted = {run["color"] for run in runs if run["items"]}
+        # Coverage, not paint: a repainted path still covers its traced pixels.
+        emitted |= {item["traced_color"] for run in runs for item in run["items"]
+                    if "traced_color" in item}
         vis_labels = lab_all[vis_guard]
         total = vis_labels.size
         pal_f = np.asarray(pal_rgb, dtype=np.float32)

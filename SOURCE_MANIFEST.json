@@ -97,8 +97,8 @@
     },
     {
       "path": "clean_base.py",
-      "sha256": "36E5CDA148AF958980783A4A590771195196569C0A3E10607E5C4D53EE6D4A8F",
-      "size": 185082
+      "sha256": "A5D7F6D3A26D98D9517A9617DA2760AAE9FF2242D4AF2CE65DDCF2E0A3D8827E",
+      "size": 194043
     },
     {
       "path": "component_repair.py",
@@ -297,8 +297,8 @@
     },
     {
       "path": "release/package_source_beta6.py",
-      "sha256": "DDEBF2F00EBC24E00298EA413CC7397CF74DB57AF8AF3CEFCCBE8356066B7D18",
-      "size": 24894
+      "sha256": "57D04443F06C08435B279547D9DB870F4D689306DCA6E0BCB34E37E0148466FB",
+      "size": 24935
     },
     {
       "path": "requirements-preview.txt",
@@ -724,6 +724,11 @@
       "path": "tests/test_handoff_service.py",
       "sha256": "C2DA9EB2FCA6CB11C1B8F79FEBD235358C20CE02EC73F478E6106258CB049DD2",
       "size": 17307
+    },
+    {
+      "path": "tests/test_interior_core_paint.py",
+      "sha256": "BD66A524201C861AE81FE86DEC0A942DCEB3682DB1F965966BBD16111565BCEC",
+      "size": 10561
     },
     {
       "path": "tests/test_job_worker.py",
