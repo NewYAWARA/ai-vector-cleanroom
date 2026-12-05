@@ -2318,6 +2318,73 @@ def _ramp_paints(pal_rgb, pal_opacity, lab_trace, *, t_range=(0.1, 0.9), abs_tol
     return ramps
 
 
+def _id_boxes(ids, wanted):
+    """Return {id: (y0, y1, x0, x1)} bounding boxes of the wanted ids in an id map."""
+    if not wanted:
+        return {}
+    ys, xs = np.nonzero(np.isin(ids, wanted))
+    values = ids[ys, xs]
+    order = np.argsort(values, kind="stable")
+    values, ys, xs = values[order], ys[order], xs[order]
+    boxes = {}
+    for ordinal in wanted:
+        start = int(np.searchsorted(values, ordinal, "left"))
+        end = int(np.searchsorted(values, ordinal, "right"))
+        if end > start:
+            boxes[ordinal] = (int(ys[start:end].min()), int(ys[start:end].max()) + 1,
+                              int(xs[start:end].min()), int(xs[start:end].max()) + 1)
+    return boxes
+
+
+def _dilution_verdict(ids, ordinal, box, den, labels, protected, traced_rgb, paint_rgb,
+                      evidence_ratio, band=2):
+    """Return (reason to keep the traced paint or None, gain away from the surroundings).
+
+    The surroundings are the source pixels in a ``band``-pixel ring just
+    outside the path's visible area.  The move from the traced paint to the
+    new paint must take it away from their mean colour by at least half the
+    length of the move.  The path's whole visible area (background and
+    protected labels excluded) must not decisively prefer the traced paint.
+    """
+    if box is None:
+        return "kept_not_away_from_surroundings", 0.0
+    height, width = ids.shape
+    y0, y1, x0, x1 = box
+    ya, yb = max(0, y0 - band), min(height, y1 + band)
+    xa, xb = max(0, x0 - band), min(width, x1 + band)
+    own = ids[ya:yb, xa:xb] == ordinal
+    grown = own
+    for _ in range(band):
+        padded = np.pad(grown, 1, constant_values=False)
+        step = np.zeros_like(grown)
+        for dy in range(3):
+            for dx in range(3):
+                step |= padded[dy:dy + grown.shape[0], dx:dx + grown.shape[1]]
+        grown = step
+    ring = grown & ~own
+    if not ring.any():
+        return "kept_not_away_from_surroundings", 0.0
+    crop = np.asarray(den[ya:yb, xa:xb], dtype=np.float64)
+    around = crop[ring].mean(0)
+    traced_rgb = np.asarray(traced_rgb, dtype=np.float64)
+    paint_rgb = np.asarray(paint_rgb, dtype=np.float64)
+    move = float(np.sqrt(((paint_rgb - traced_rgb) ** 2).sum()))
+    away = float(np.sqrt(((paint_rgb - around) ** 2).sum()) - np.sqrt(((traced_rgb - around) ** 2).sum()))
+    if away < 0.5 * move:
+        return "kept_not_away_from_surroundings", away
+    lab = np.asarray(labels[ya:yb, xa:xb])
+    visible = own & (lab >= 0)
+    if protected:
+        visible &= ~np.isin(lab, sorted(protected))
+    pixels = crop[visible]
+    if len(pixels):
+        to_paint = float(np.sqrt(((pixels - paint_rgb) ** 2).sum(1)).mean())
+        to_traced = float(np.sqrt(((pixels - traced_rgb) ** 2).sum(1)).mean())
+        if to_traced <= evidence_ratio * to_paint:
+            return "kept_whole_area_prefers_traced", away
+    return None, away
+
+
 def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, height, *,
                           protected=(), evidence_ratio=0.6, min_interior_px=4,
                           max_protected_share=0.10):
@@ -2342,6 +2409,16 @@ def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, he
     is nearest a ramp paint (``_ramp_paints``), the interior is itself part
     of a blur or antialias band, so no design colour is decisive and the
     traced paint stays.
+
+    A repaint must also undo dilution (``_dilution_verdict``).  The rim mixes
+    the path's ink with what lies around it, so a correct repaint moves the
+    paint mostly away from the surrounding colour.  A move towards the
+    surroundings or sideways means the interior is not the path's ink (the
+    counter of a glyph too thin to hold any pure pixel, or noise between two
+    near-identical paints).  And when the path's whole visible area
+    decisively prefers the traced paint, by the same ``evidence_ratio``, the
+    interior was a small part of a mostly different path (a halo line that
+    only touches a stroke at a junction) and the traced paint stays.
     """
     import resvg_py
 
@@ -2350,6 +2427,7 @@ def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, he
              "evidence_ratio": evidence_ratio, "min_interior_px": min_interior_px,
              "paths": len(paths), "repainted_paths": 0, "kept_small_interior": 0,
              "kept_protected": 0, "kept_ramp_target": 0, "kept_indecisive": 0,
+             "kept_not_away_from_surroundings": 0, "kept_whole_area_prefers_traced": 0,
              "ramp_paints": 0, "records": []}
     if not paths or len(paths) >= 0xFFFFFF:
         return {}, audit
@@ -2433,14 +2511,25 @@ def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, he
         ((pixels - target_rgb[pixel_ids]) ** 2).sum(1)))
     to_snap = np.bincount(pixel_ids, minlength=count, weights=np.sqrt(
         ((pixels - snap_rgb[pixel_ids]) ** 2).sum(1)))
+    decisive = []
     for ordinal in sorted(candidates):
-        fill, snap, target, mean = candidates[ordinal]
         if to_target[ordinal] > evidence_ratio * to_snap[ordinal]:
             audit["kept_indecisive"] += 1
+        else:
+            decisive.append(ordinal)
+    boxes = _id_boxes(ids, decisive)
+    den_all = np.asarray(den)
+    for ordinal in decisive:
+        fill, snap, target, mean = candidates[ordinal]
+        verdict, away = _dilution_verdict(ids, ordinal, boxes.get(ordinal), den_all, labels, protected,
+                                          pal[snap], pal[target], evidence_ratio)
+        if verdict:
+            audit[verdict] += 1
             continue
         result[ordinal - 1] = target
         pixels_here = int(usable_counts[ordinal])
         audit["records"].append({
+            "away_from_surroundings": round(away, 1),
             "vtracer_fill": fill.lower(),
             "traced_paint": "#{:02x}{:02x}{:02x}".format(*(int(v) for v in pal[snap])),
             "interior_mean": "#{:02x}{:02x}{:02x}".format(

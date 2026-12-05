@@ -4,8 +4,8 @@ A thin object's traced fill is the mean of its cluster including the
 antialias rim, so the RGB-nearest paint can be a lighter ramp paint the object
 does not contain.  These tests pin the evidence (the path's own visible,
 rim-free interior), the protections (gradient placeholders, light overlays,
-opacity, background) and the end-to-end promise: paint changes, geometry and
-stacking do not.
+opacity, background, ramp paints, dilution guards) and the end-to-end
+promise: paint changes, geometry and stacking do not.
 """
 from __future__ import annotations
 
@@ -248,6 +248,82 @@ class RampTargetTests(unittest.TestCase):
         labels[:, 24:40] = -1
         self.assertEqual(clean_base._ramp_paints(
             [self.PURPLE, self.WHITE, light, off_line], [0.5, 0.5, 1.0, 1.0], labels), set())
+
+
+class DilutionGuardTests(unittest.TestCase):
+    """A repaint must undo dilution, never add it.
+
+    The rim of a thin object mixes its ink with what lies around it, so the
+    traced paint sits between the ink and the surroundings and the right
+    repaint moves away from them.  When the interior is not the object's ink
+    (the counter of a glyph too thin to hold a pure pixel, a small junction in
+    a halo path, noise between two near-identical paints) the move goes towards
+    the surroundings or sideways, or the path's whole visible area gets worse.
+    Then the traced paint stays; otherwise one glyph of a wordmark ends up in a
+    lighter paint of its own and Select Same Fill misses it.
+    """
+
+    INK, PALE, HALO = (35, 70, 110), (150, 170, 195), (110, 135, 165)
+
+    def test_a_glyph_too_thin_to_hold_its_ink_keeps_the_ink(self):
+        # A "0" whose one-pixel strokes are already diluted by the page and
+        # whose only rim-free pixels are its pale counter.  PALE is a design
+        # colour (it has a solid area), and the interior evidence for it is
+        # decisive, but moving the glyph to PALE moves it towards the page.
+        palette = [self.INK, self.PALE]
+        den = np.full((40, 60, 3), 255.0, dtype=np.float32)
+        labels = np.full((40, 60), -1, dtype=np.int32)
+        den[4:20, 40:56], labels[4:20, 40:56] = self.PALE, 1
+        den[5:35, 8:13], labels[5:35, 8:13] = (90, 110, 140), 0
+        den[6:34, 9:12], labels[6:34, 9:12] = (175, 190, 210), 1
+        result, audit = _run([(_box(8, 5, 13, 35), _hex(self.INK))], den, labels, palette)
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_not_away_from_surroundings"], 1)
+
+    def test_a_halo_that_only_touches_a_stroke_keeps_its_halo_paint(self):
+        # A halo path of one-pixel lines with a small solid junction of ink: the
+        # junction is the only interior and it is pure ink, but the path is
+        # mostly halo, so painting all of it in ink makes it worse overall.
+        palette = [self.INK, self.HALO]
+        den = np.full((40, 40, 3), 255.0, dtype=np.float32)
+        labels = np.full((40, 40), -1, dtype=np.int32)
+        for x in (10, 21):
+            den[5:35, x], labels[5:35, x] = self.HALO, 1
+        den[18:22, 14:18], labels[18:22, 14:18] = self.INK, 0
+        d = "M10 5 H11 V35 H10 Z M21 5 H22 V35 H21 Z M14 18 H18 V22 H14 Z"
+        result, audit = _run([(d, _hex(self.HALO))], den, labels, palette)
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_whole_area_prefers_traced"], 1)
+
+    def test_noise_between_two_near_identical_paints_is_not_a_repaint(self):
+        # Two near-identical dark paints, as compression noise splits one design
+        # colour into.  The interior is nearer the other one, but the move is
+        # sideways to the page: it undoes no dilution, so the path keeps its paint.
+        first, second = (41, 70, 106), (47, 69, 95)
+        den = np.full((40, 40, 3), 255.0, dtype=np.float32)
+        labels = np.full((40, 40), -1, dtype=np.int32)
+        den[5:35, 10:17], labels[5:35, 10:17] = second, 1
+        for x in (9, 17):
+            den[5:35, x], labels[5:35, x] = _mix(second, (255, 255, 255), 0.5), 1
+        result, audit = _run([(_box(9, 5, 18, 35), _hex(first))], den, labels, [first, second])
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_not_away_from_surroundings"], 1)
+
+    def test_a_path_with_nothing_around_it_keeps_its_paint(self):
+        # Without surroundings there is no rim blend to undo.
+        den = np.full((20, 20, 3), CORE, dtype=np.float32)
+        labels = np.zeros((20, 20), dtype=np.int32)
+        result, audit = _run([(_box(0, 0, 20, 20), _hex(RAMP))], den, labels, [CORE, RAMP, LIGHT])
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_not_away_from_surroundings"], 1)
+
+    def test_undoing_a_rim_blend_moves_straight_away_from_the_surroundings(self):
+        den, labels = _bar_scene()
+        result, audit = _run([(_box(9, 5, 18, 35), "#353e47")], den, labels,
+                             [CORE, RAMP, LIGHT])
+        self.assertEqual(result, {0: 0})
+        move = float(np.sqrt(((np.asarray(CORE) - np.asarray(RAMP)) ** 2).sum()))
+        self.assertAlmostEqual(audit["records"][0]["away_from_surroundings"], move, delta=0.5)
 
 
 class RepaintedInkAccountingTests(unittest.TestCase):

@@ -97,8 +97,8 @@
     },
     {
       "path": "clean_base.py",
-      "sha256": "A817AE354ADC30BFE695A04EB68386ABDFB60918EB3AD80A03D5E531DE2669DC",
-      "size": 196891
+      "sha256": "CEE03146345E3CCAACCD294643444F6322B04F84A9AE3981DBA8C88ECA0047E5",
+      "size": 201026
     },
     {
       "path": "component_repair.py",
@@ -727,8 +727,8 @@
     },
     {
       "path": "tests/test_interior_core_paint.py",
-      "sha256": "6CBBF438CB244A52154F9BFA8F2D95CD8BD8C80613AEFC7B890AD3FF84403A43",
-      "size": 16014
+      "sha256": "713EA951687ED4D54BE7F9AC07D44AC8A662D4E6115C23EF787C6740CE65D91D",
+      "size": 20375
     },
     {
       "path": "tests/test_job_worker.py",
