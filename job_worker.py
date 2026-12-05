@@ -59,6 +59,8 @@ _FINGERPRINT_SOURCE_FILES = (
     "gradient_reconstruction_stage.py",
     "geometry_error_optimizer.py",
     "curve_refit_stage.py",
+    "shape_regularization_stage.py",
+    "source_scene_window.py",
 )
 _FINGERPRINT_LOCK_FILES = (
     "requirements/core-py312.lock.txt",

@@ -1491,7 +1491,9 @@ document.getElementById('editing').onclick=async()=>{
   window.open(r.url,'_blank');}catch(_){}};
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function outputUrl(rel){return '/output/'+String(rel||'').split('/').map(encodeURIComponent).join('/');}
-function optionSet(values,current){return values.map(v=>'<option value="'+esc(v)+'"'+(String(v)===String(current)?' selected':'')+'>'+esc(v)+'</option>').join('');}
+function optionSet(values,current){const known=values.some(v=>String(v)===String(current));
+ return values.map(v=>'<option value="'+esc(v)+'"'+(String(v)===String(current)?' selected':'')+'>'+esc(v)+'</option>').join('')+
+  (known?'':'<option value="'+esc(current)+'" selected disabled>'+esc(current)+'</option>');}
 function optText(opts){const names={background:'背景',geometry:'幾何',strokes:'筆畫',gradients:'漸層',colors:'色數',curve_error_percent:'曲線誤差率%'};
  return Object.entries(opts||{}).filter(([k])=>names[k]).map(([k,v])=>names[k]+'='+v).join(' · ')||'預設';}
 function featureText(r){
@@ -1822,6 +1824,15 @@ class Handler(BaseHTTPRequestHandler):
             }
             for key, allowed in choices.items():
                 if key in overrides and overrides[key] not in allowed:
+                    if key == "geometry":
+                        # Interim until the workbench offers every level: a
+                        # result made with another level (for example from
+                        # the command line) must not silently rerun as one
+                        # of the listed levels.
+                        return self._send(400, json.dumps(
+                            {"error": "此結果使用的幾何等級尚未在工作台開放，"
+                                      "請改選其他等級重跑，或改用命令列。"},
+                            ensure_ascii=False), "application/json")
                     return self._send(400, json.dumps(
                         {"error": f"invalid {key} option"}),
                         "application/json")

@@ -58,6 +58,19 @@ RECONSTRUCTION_KEYS = ("strokes", "gradients", "geometry")
 # The curve-refit bounded block search evaluates at most this many blocks; one
 # final revalidation of the kept blocks may follow.
 CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES = 24
+# ``regular`` is opt-in: it traces, builds candidates and selects exactly as
+# ``conservative`` and only then runs the source-evidence
+# shape_regularization stage.  clean_base never sees ``regular``.
+GEOMETRY_LEVELS = ("conservative", "normal", "off", "regular")
+_TRACE_GEOMETRY = {"regular": "conservative"}
+SHAPE_REGULARIZATION_SCHEMA = "ai-vector-cleanroom.shape-regularization/v1"
+
+
+def _trace_geometry(level):
+    """Return the clean_base geometry level that traces ``level``."""
+    return _TRACE_GEOMETRY.get(level, level)
+
+
 _CANDIDATE_GAIN = {
     "foreground": 1.0,
     "color_fidelity": 1.0,
@@ -849,7 +862,7 @@ def validate_svg_stage_renders(before_svg: Path, after_svg: Path, stage: str,
             alpha_guard = compare_alpha_topology(before_png, after_png)
             metrics["alpha_topology"] = alpha_guard
             metrics["accepted"] = bool(metrics["accepted"] and alpha_guard["accepted"])
-            if stage.startswith("curve_refit"):
+            if stage.startswith(("curve_refit", "shape_regularization")):
                 from alpha_topology import compare_composed_alpha
                 try:
                     composed = compare_composed_alpha(
@@ -2635,6 +2648,206 @@ def _replace_curve_refit_detail_with_frontier(
         "uses_colour_or_pixel_similarity": False,
     }
     return updated
+
+
+def _attempt_shape_regularization_transaction(svg_path: Path, source_png: Path,
+                                              reference_png: Path,
+                                              flat_png: Path, metric_ref: Path,
+                                              stats, *, scored_svg=None):
+    """Bind the opt-in ``regular`` stage to this run and its guards.
+
+    Only ``--geometry regular`` reaches this function.  It computes the
+    user-unit to native-pixel mapping and the renderer-guard resolution,
+    then hands the stage module its document-level guards:
+
+    * G4 ``renderer`` / ``renderer_exact``: ``validate_svg_stage_renders``
+      under the stage name (alpha topology plus composed alpha) or its
+      ``_exact`` variant (pixel-array equality);
+    * G5 ``gradient_geometry``: the gradient geometry snapshot is unchanged;
+    * G6 ``self_check``: aggregate self-check non-regression;
+    * G7 ``dom_invariants``: only drawable geometry and stage claims change.
+
+    ``scored_svg`` is ``(sha256, scores)`` when the caller already holds the
+    ``self_check`` of exactly those bytes with these references, gradient
+    evidence and viewBox; G6 then reuses it instead of rendering those bytes
+    again.  Self-check scores depend only on those inputs.
+
+    The module owns the snapshot, the transactions and the rollback.  Any
+    failure here becomes ``status="error"`` with the SVG bytes unchanged; the
+    stage never fails a conversion.
+    """
+    import hashlib
+
+    from svg_postprocess import atomic_replace_bytes
+
+    svg_path = Path(svg_path)
+    original = None
+    try:
+        original = svg_path.read_bytes()
+        import shape_regularization_stage as regularization
+        from PIL import Image
+
+        with Image.open(source_png) as image:
+            # Header only: the stage refuses large sources before decoding.
+            source_size = tuple(int(value) for value in image.size)
+        native_mapping = regularization.native_mapping_record(
+            original, source_size)
+        validation_width = _validation_render_width(
+            stats.viewbox,
+            min_longest=regularization.G4_MINIMUM_RENDER_LONGEST_PX)
+        tolerance_px = max(1, int(math.ceil(
+            regularization.G4_TOLERANCE_NATIVE_PX * validation_width
+            / max(source_size))))
+        render_cache = {}
+        score_cache = {}
+        reused_scores = set()
+        if scored_svg is not None:
+            scored_digest, scored_scores = scored_svg
+            score_cache[str(scored_digest)] = scored_scores
+            reused_scores.add(str(scored_digest))
+
+        def renderer_guard(before_svg, after_svg, *, exact=False):
+            stage = (regularization.EXACT_STAGE_NAME if exact
+                     else regularization.STAGE_NAME)
+            metrics = validate_svg_stage_renders(
+                Path(before_svg), Path(after_svg), stage,
+                gradient_info=stats.gradient_info, render_cache=render_cache,
+                render_size=validation_width, tolerance_px=tolerance_px)
+            return {
+                "accepted": bool(
+                    metrics.get("external_render_check") == "completed"
+                    and metrics.get("accepted") is True),
+                "stage": stage,
+                "validation_render_width_px": validation_width,
+                "tolerance_px": 0 if exact else tolerance_px,
+                "render_guard": metrics,
+            }
+
+        def exact_renderer_guard(before_svg, after_svg):
+            return renderer_guard(before_svg, after_svg, exact=True)
+
+        def gradient_geometry_guard(before_svg, after_svg):
+            before = _gradient_geometry_snapshot(Path(before_svg))
+            after = _gradient_geometry_snapshot(Path(after_svg))
+            return {
+                "accepted": before == after,
+                "before_object_count": len(before),
+                "after_object_count": len(after),
+                "before_geometry_sha256": _gradient_geometry_digest(before),
+                "after_geometry_sha256": _gradient_geometry_digest(after),
+            }
+
+        def scores_for(path):
+            key = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            if key not in score_cache:
+                score_cache[key] = self_check(
+                    Path(path), flat_png, metric_ref,
+                    gradient_info=stats.gradient_info, viewbox=stats.viewbox)
+            return score_cache[key], key in reused_scores
+
+        def detail_p10(scores):
+            value = (scores.get("detail_grid") or {}).get("p10_score_percent")
+            return float(value) if isinstance(value, (int, float)) else None
+
+        def self_check_guard(before_svg, after_svg):
+            (before, reused), (after, _) = scores_for(before_svg), scores_for(after_svg)
+            before_fg, after_fg = before.get("foreground"), after.get("foreground")
+            before_p10, after_p10 = detail_p10(before), detail_p10(after)
+            before_gate = _evaluate_visual_gate(before)["status"]
+            after_gate = _evaluate_visual_gate(after)["status"]
+            foreground_limit = regularization.G6_MAXIMUM_FOREGROUND_DROP
+            detail_limit = regularization.G6_MAXIMUM_DETAIL_P10_DROP
+            triggers = []
+            if after_fg is None:
+                triggers.append("foreground_unscored")
+            elif before_fg is not None and after_fg < before_fg - foreground_limit:
+                triggers.append("foreground_drop_gt_0.25")
+            if before_p10 is not None and after_p10 is None:
+                triggers.append("detail_p10_unscored")
+            elif (before_p10 is not None and after_p10 is not None
+                  and after_p10 < before_p10 - detail_limit):
+                triggers.append("detail_p10_drop_gt_1.0")
+            if before_gate == "accepted" and after_gate != "accepted":
+                triggers.append("visual_gate_left_accepted")
+            return {
+                "accepted": not triggers,
+                "foreground_before": before_fg,
+                "foreground_after": after_fg,
+                "detail_p10_before": before_p10,
+                "detail_p10_after": after_p10,
+                "visual_gate_before": before_gate,
+                "visual_gate_after": after_gate,
+                "maximum_allowed_foreground_drop": foreground_limit,
+                "maximum_allowed_detail_p10_drop": detail_limit,
+                "triggered_by": triggers,
+                "before_scores_reused": reused,
+            }
+
+        def dom_invariants_guard(before_svg, after_svg):
+            return regularization.check_dom_invariants(
+                Path(before_svg).read_bytes(), Path(after_svg).read_bytes())
+
+        guards = {
+            "renderer": renderer_guard,
+            "renderer_exact": exact_renderer_guard,
+            "gradient_geometry": gradient_geometry_guard,
+            "self_check": self_check_guard,
+            "dom_invariants": dom_invariants_guard,
+        }
+        return regularization.attempt_shape_regularization(
+            svg_path, Path(source_png), Path(reference_png),
+            native_mapping=native_mapping, guards=guards)
+    except ConversionInterrupted:
+        raise
+    except Exception as exc:
+        # The module returns its own error report; this covers only binding
+        # failures before it could start (import, mapping, guard inputs).
+        try:
+            current = svg_path.read_bytes()
+            if original is not None and current != original:
+                atomic_replace_bytes(svg_path, original)
+                current = original
+        except OSError:
+            current = None
+        return {
+            "schema": SHAPE_REGULARIZATION_SCHEMA,
+            "status": "error",
+            "reason": f"{type(exc).__name__}: {exc}"[:400],
+            "level": "regular",
+            "before_sha256": (hashlib.sha256(original).hexdigest()
+                              if original is not None else None),
+            "after_sha256": (hashlib.sha256(current).hexdigest()
+                             if current is not None else None),
+        }
+
+
+_SHAPE_REGULARIZATION_WARNINGS = {
+    "error": ("shape regularization unavailable; previous validated SVG "
+              "preserved"),
+    "budget_exhausted": ("shape regularization reached its safety time limit; "
+                         "previous validated SVG preserved"),
+}
+
+
+def _shape_regularization_outcome(effective_geometry, attempt):
+    """Return ``(stage report, warning or None)`` for a ``regular`` request.
+
+    When the geometry-off candidate won the selection, the selection judged
+    the geometry candidate worse, so the stage changes nothing.  This is an
+    engineering default that the maintainer may override.
+    """
+    if effective_geometry == "off":
+        return {
+            "schema": SHAPE_REGULARIZATION_SCHEMA,
+            "status": "skipped",
+            "reason": "geometry_off_candidate_selected",
+            "level": "regular",
+        }, None
+    report = attempt()
+    if not isinstance(report, dict):
+        report = {"schema": SHAPE_REGULARIZATION_SCHEMA, "status": "error",
+                  "reason": "stage returned no report", "level": "regular"}
+    return report, _SHAPE_REGULARIZATION_WARNINGS.get(report.get("status"))
 
 
 def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
@@ -4612,6 +4825,29 @@ These are conservative structural improvements. They do not recover the
 original font/layer file and do not prove an 80% time saving; timed designer
 editing remains the final acceptance test.
 """
+    # Only ``--geometry regular`` records this stage; other levels keep the
+    # README byte-identical.
+    shape_block = ""
+    shape = stages.get("shape_regularization")
+    if isinstance(shape, dict):
+        def _count(key):
+            value = shape.get(key)
+            return len(value) if isinstance(value, list) else 0
+        status = str(shape.get("status") or "unknown")
+        if shape.get("reason"):
+            status += f" ({shape['reason']})"
+        shape_block = f"""
+Shape regularization (opt-in: --geometry regular)
+-------------------------------------------------
+  - Status: {status}
+  - Regularized from source evidence: {_count('committed')}
+  - Kept as drawn (systematic deviation): {_count('kept_drawn')}
+  - Undecidable, left as free curves: {_count('undecidable')}
+  - Rejected by guards: {_count('rejected_by_guard')}
+
+A traced outline is replaced only where the original pixels cannot tell it
+apart from the regular shape; everything else stays as drawn.
+"""
     optional_files = ""
     if paint_manifest_name:
         optional_files += (f"\n  {paint_manifest_name:<28} Paint-role manifest for repeatable global recolouring.")
@@ -4666,7 +4902,7 @@ What the tool did
     ordering invariants and exact validation-resolution raster checks.
   - Assigned stable object IDs and kept unsafe group proposals as report-only
     manifests instead of changing SVG stacking order.
-{final_structure_line}{geo_block}{score_block}{enhancement_block}
+{final_structure_line}{geo_block}{score_block}{enhancement_block}{shape_block}
 Limitations
 -----------
   - Bitmap images do not contain original vector curves, font data, or layer
@@ -4827,7 +5063,7 @@ def process_one(img_path: Path, out_base: str, args, output_dir: Path,
                               white_threshold=options["white_threshold"],
                               background=options["background"],
                               max_size=options["max_size"],
-                              geometry=options["geometry"],
+                              geometry=_trace_geometry(options["geometry"]),
                               strokes=options["strokes"],
                               gradients=options["gradients"],
                               curve_error_percent=options[
@@ -5318,6 +5554,38 @@ def process_one(img_path: Path, out_base: str, args, output_dir: Path,
               f"{len(source_repair_report.get('committed', []))} source-verified repairs")
     elif source_repair_report.get("status") == "error":
         warnings.append("source reconstruction unavailable; previous validated SVG preserved")
+
+    # Opt-in shape regularization (``--geometry regular`` only).  It sees the
+    # final paints of source reconstruction, and it precedes curve refit,
+    # whose evidence binds the final path digests.  Existing levels never
+    # enter this block, so their report and metadata carry no such stage.
+    if requested_options["geometry"] == "regular":
+        _emit("shape_regularization", "正在依原圖證據規整幾何")
+        # The final source guard scored exactly the file that source
+        # reconstruction received.  Unless that stage committed (new bytes
+        # and new gradient evidence), the stage input is that file, so G6
+        # reuses the score instead of rendering it again.
+        scored_svg = None
+        if ((enhancement_report.get("final_source_guard") or {}).get("status")
+                in ("accepted", "annulus_rolled_back")
+                and source_repair_report.get("status") != "committed"
+                and source_repair_report.get("before_svg_sha256")):
+            scored_svg = (source_repair_report["before_svg_sha256"], scores)
+        shape_report, shape_warning = _shape_regularization_outcome(
+            effective_options["geometry"],
+            lambda: _attempt_shape_regularization_transaction(
+                svg_path, deliver / "source_original.png", ref_png,
+                flat_chk, metric_ref, stats, scored_svg=scored_svg))
+        enhancement_report.setdefault("stages", {})[
+            "shape_regularization"] = shape_report
+        if shape_report.get("status") in ("committed", "partially_committed"):
+            print(f"  Shape regularization {shape_report['status']}: "
+                  f"{len(shape_report.get('committed') or [])} "
+                  "source-verified element(s)")
+        elif shape_report.get("status") == "rolled_back":
+            print("  Shape regularization rolled back: a guard rejected it")
+        if shape_warning:
+            warnings.append(shape_warning)
 
     # Error-bounded refitting targets the designer's chief curve complaint:
     # trace-like micro cubics and redundant anchors.  It runs before paint-role
@@ -5925,11 +6193,13 @@ def build_arg_parser():
     ap.add_argument("--gradients", choices=["on", "off"], default="on",
                     help="rebuild banded color ramps as linear gradient "
                          "fills (default: on)")
-    ap.add_argument("--geometry", choices=["conservative", "normal", "off"],
+    ap.add_argument("--geometry", choices=list(GEOMETRY_LEVELS),
                     default="conservative",
                     help="geometry regularization level (default: conservative; "
                          "normal additionally straightens ring/band edges into "
-                         "mathematical arcs)")
+                         "mathematical arcs; regular is opt-in: it traces as "
+                         "conservative, then regularizes shapes only where the "
+                         "original pixels support it)")
     ap.add_argument(
         "--curve-error-percent", type=float, default=0.25,
         help="maximum normalised curve-fitting p95 error as a percentage of "
@@ -5942,6 +6212,10 @@ def build_arg_parser():
 
 
 def validate_args(ap, args):
+    # Job overrides bypass argparse choices, so check the level here too.
+    if args.geometry not in GEOMETRY_LEVELS:
+        ap.error(f"--geometry must be one of {', '.join(GEOMETRY_LEVELS)}, "
+                 f"got {args.geometry!r}")
     if args.colors and not 2 <= args.colors <= 64:
         ap.error(f"--colors must be 0 (auto) or between 2 and 64, got {args.colors}")
     if not 0 <= args.white_threshold <= 255:

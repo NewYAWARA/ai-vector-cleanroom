@@ -242,8 +242,8 @@
     },
     {
       "path": "job_worker.py",
-      "sha256": "E020C351ADCDA842D09E8407F4E56A5F3E9E52D3EBEFD9798C7AF4E5DEC89621",
-      "size": 24547
+      "sha256": "FB7C19694FC27C4D6ADAE9DA4455183490DF96C3EB4B7FEB9542BB45A6B0AD9F",
+      "size": 24614
     },
     {
       "path": "local_refine.py",
@@ -297,8 +297,8 @@
     },
     {
       "path": "release/package_source_beta6.py",
-      "sha256": "57D04443F06C08435B279547D9DB870F4D689306DCA6E0BCB34E37E0148466FB",
-      "size": 24935
+      "sha256": "B8F7454551F24566EC7A31C05D833E9E8E8FB4958C2C29ABFFE120CB8A90B26C",
+      "size": 25139
     },
     {
       "path": "requirements-preview.txt",
@@ -334,6 +334,11 @@
       "path": "setup_windows.py",
       "sha256": "19E858FFEA2E3318FF0B35581FCC4CD782E83FA18BC65BD2F30F43EB2FF9FE98",
       "size": 18484
+    },
+    {
+      "path": "shape_regularization_stage.py",
+      "sha256": "C53537D791A7A5A9CBA2C8D9F4C37CA296B10C9434E3AB5E10832100CBC16CBB",
+      "size": 91070
     },
     {
       "path": "source_boundary_evidence.py",
@@ -384,6 +389,11 @@
       "path": "source_scene_guard.py",
       "sha256": "FDAED82874C13E8FE58AEA3453935BE8492F6A3F415548D1A8E22E9C11D16C84",
       "size": 39207
+    },
+    {
+      "path": "source_scene_window.py",
+      "sha256": "5E83437478BF7E5A54EDE23CB05636C2C721AB0E07464D333C6A9488E47748E4",
+      "size": 31412
     },
     {
       "path": "source_topology_audit.py",
@@ -791,6 +801,16 @@
       "size": 10590
     },
     {
+      "path": "tests/test_shape_regularization_level.py",
+      "sha256": "412750B89ECA9C040B41DC6DA62EEED29E4B95D0B0BB065E4B57658E51721356",
+      "size": 29824
+    },
+    {
+      "path": "tests/test_shape_regularization_stage.py",
+      "sha256": "E8491E4AC73156676676E5F58605DA2AC4551CBBE0BAF6EF324C9E621173E369",
+      "size": 66461
+    },
+    {
       "path": "tests/test_source_boundary_evidence.py",
       "sha256": "11E92709AACFB7D27D675FE4F1A830778744A9451E79D243E138D1017F5F9034",
       "size": 24640
@@ -849,6 +869,11 @@
       "path": "tests/test_source_scene_guard.py",
       "sha256": "A72B4282E55FE8C8A51505C0D5AB2B60BC27B473679DB7EC82AE5125E5FE7ACB",
       "size": 18969
+    },
+    {
+      "path": "tests/test_source_scene_window.py",
+      "sha256": "00021E694E93F5C26F6320545803B3A85EAEF74CBA15B5F1941C7E1A8B84A388",
+      "size": 26491
     },
     {
       "path": "tests/test_source_topology_audit.py",
@@ -912,8 +937,8 @@
     },
     {
       "path": "vector_cleanroom.py",
-      "sha256": "1A5AAD9A8E290BB6D89572F614C27C8B34F7ECA5B084CC6A9ACA2CC876C12F4A",
-      "size": 302754
+      "sha256": "C72EF4EAD7CAC3F9E14BA5F3C47489B98BE789C277F14BAA1DBCE2F94DDFE94C",
+      "size": 315985
     },
     {
       "path": "workbench.bat",
@@ -922,8 +947,8 @@
     },
     {
       "path": "workbench.py",
-      "sha256": "838E5F09F967BEE9729040A345C6CC45744B25E9FE5B4C094468B518A96F732F",
-      "size": 88442
+      "sha256": "BC124D7E6F973F936711EA3DB679B555A7CF1E9C9406AFD3366EB46DFC008979",
+      "size": 89229
     },
     {
       "path": "使用說明.txt",
