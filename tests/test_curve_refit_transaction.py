@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -318,8 +319,28 @@ def _many_refit_scene(count):
     return original.encode("ascii"), candidate.encode("ascii"), details
 
 
+def _guard_failing_refits_of(original, identifiers):
+    """A render guard that fails every candidate still holding a refit of these paths."""
+    source = {node.get("id"): node.get("d")
+              for node in ET.fromstring(original).iter() if node.get("id")}
+
+    def guard(_before, after, *_args, **_kwargs):
+        candidate = {node.get("id"): node.get("d")
+                     for node in ET.fromstring(Path(after).read_bytes()).iter()
+                     if node.get("id")}
+        result = _render_guard()
+        result["alpha_topology"] = {"accepted": all(
+            candidate.get(identifier) == source[identifier]
+            for identifier in identifiers)}
+        return result
+    return guard
+
+
+_CLOCKS = ("monotonic", "perf_counter", "time", "process_time", "thread_time")
+
+
 class _SteppingClock:
-    """time.monotonic stand-in that advances by a fixed step on every read."""
+    """Clock stand-in that advances by a fixed step on every read, of any clock."""
 
     def __init__(self, step):
         self.step = float(step)
@@ -947,8 +968,14 @@ class CurveRefitTransactionTests(unittest.TestCase):
 
         ``guard`` is the render guard returned for every candidate, or a
         function of (before, after, ...) that builds one.  ``clock`` replaces
-        time.monotonic while the transaction runs.
+        every clock of the time module while the transaction runs (monotonic,
+        perf_counter, time, process_time, thread_time and their _ns forms),
+        so a search timed by any of them sees it.  A clock bound into
+        vector_cleanroom at import (``from time import monotonic``) is a
+        module attribute there, not a time attribute, so those aliases are
+        replaced as well.
         """
+        import vector_cleanroom
         with tempfile.TemporaryDirectory() as folder:
             svg = Path(folder) / "live.svg"
             svg.write_bytes(original)
@@ -966,7 +993,19 @@ class CurveRefitTransactionTests(unittest.TestCase):
                     "vector_cleanroom.self_check",
                     return_value=_source_scores()))
                 if clock is not None:
-                    stack.enter_context(patch("time.monotonic", new=clock))
+                    def clock_ns():
+                        return int(clock() * 1_000_000_000)
+
+                    # Read the real functions before anything is patched.
+                    real = [(getattr(time, name), clock) for name in _CLOCKS]
+                    real += [(getattr(time, f"{name}_ns"), clock_ns) for name in _CLOCKS]
+                    for alias, value in list(vars(vector_cleanroom).items()):
+                        replacement = next((new for function, new in real if value is function), None)
+                        if replacement is not None:
+                            stack.enter_context(patch.object(vector_cleanroom, alias, new=replacement))
+                    for name in _CLOCKS:
+                        stack.enter_context(patch(f"time.{name}", new=clock))
+                        stack.enter_context(patch(f"time.{name}_ns", new=clock_ns))
                 report = _attempt_curve_refit_transaction(
                     svg, Path(folder) / "flat.png",
                     Path(folder) / "source.png", stats)
@@ -1014,20 +1053,25 @@ class CurveRefitTransactionTests(unittest.TestCase):
         2N - 2 probes.  13 refits run out of blocks on exactly the 24th
         probe (search_space_exhausted); 14 refits still hold blocks after
         it (probe_cap).  The reason follows the blocks left, not the count.
+        The same under a frozen clock and under one adding 1e6 s per read;
+        at the parent commit the latter stopped both searches before their
+        first probe (wall_clock_budget, 2 blocks left).
         """
         failed = _render_guard()
         failed["alpha_topology"] = {"accepted": False}
         for count, remaining, reason in ((13, 0, "search_space_exhausted"),
                                          (14, 2, "probe_cap")):
-            with self.subTest(refits=count):
-                original, candidate, details = _many_refit_scene(count)
-                report, final = self._run_scene(
-                    original, _subset_proposal(candidate, details), failed)
-                self.assertEqual(final, original)
-                search = self._assert_mirrored_search(report)
-                self.assertEqual(len(search["attempts"]), 24)
-                self.assertEqual(search["remaining_block_count"], remaining)
-                self.assertEqual(search["stop_reason"], reason)
+            for step in (0.0, 1e6):
+                with self.subTest(refits=count, step=step):
+                    original, candidate, details = _many_refit_scene(count)
+                    report, final = self._run_scene(
+                        original, _subset_proposal(candidate, details), failed,
+                        _SteppingClock(step))
+                    self.assertEqual(final, original)
+                    search = self._assert_mirrored_search(report)
+                    self.assertEqual(len(search["attempts"]), 24)
+                    self.assertEqual(search["remaining_block_count"], remaining)
+                    self.assertEqual(search["stop_reason"], reason)
 
     def test_a_failed_block_search_says_error_only_when_its_loop_raised(self):
         """stop_reason "error" means the loop raised; a later failure keeps the loop's reason.
@@ -1093,8 +1137,14 @@ class CurveRefitTransactionTests(unittest.TestCase):
         self.assertGreater(search["remaining_block_count"], 0)
         self.assertEqual(search["stop_reason"], "probe_cap")
 
-    def test_wall_clock_stop_is_recorded_as_wall_clock_budget(self):
-        """The same 32-refit scene with a clock that jumps 100 s per read."""
+    def test_wall_clock_cannot_stop_the_block_search(self):
+        """The same 32-refit scene with a clock that jumps 100 s per read.
+
+        The elapsed time is recorded, far beyond the old 45 s budget, but
+        only the probe cap ends the search.  While the 45 s test decided,
+        this clock ended the search before its first probe
+        (stop_reason wall_clock_budget, no attempt).
+        """
         original, candidate, details = _many_refit_scene(32)
         failed = _render_guard()
         failed["alpha_topology"] = {"accepted": False}
@@ -1104,9 +1154,147 @@ class CurveRefitTransactionTests(unittest.TestCase):
         self.assertGreater(clock.reads, 0)
         self.assertEqual(final, original)
         search = self._assert_mirrored_search(report)
-        self.assertEqual(search["attempts"], [])
-        self.assertEqual(search["remaining_block_count"], 2)
-        self.assertEqual(search["stop_reason"], "wall_clock_budget")
+        self.assertEqual(len(search["attempts"]), 24)
+        self.assertGreater(search["remaining_block_count"], 0)
+        self.assertEqual(search["stop_reason"], "probe_cap")
+        self.assertGreater(search["machine_elapsed_seconds"], 45)
+        self.assertEqual(search["wall_clock_policy"], "recorded_only")
+        self.assertNotIn("search_budget_seconds", search)
+        self.assertNotIn(
+            "one_probe_and_final_revalidation_may_overrun_budget", search)
+
+    @staticmethod
+    def _search_outcome(report, final):
+        """What the block search decided and what the designer receives."""
+        search = report["subset_fallback"]["bounded_subset_search"]
+        return {
+            "attempts": [(item["rollback_ids"], item["accepted"])
+                         for item in search["attempts"]],
+            "stop_reason": search["stop_reason"],
+            "status": report["status"],
+            "svg": final,
+        }
+
+    def test_a_slow_clock_gives_the_frozen_clock_result(self):
+        """A clock adding 100 s per read gives the frozen-clock result.
+
+        Same attempts (rollback IDs and verdicts), stop reason and final SVG
+        bytes.  At the parent commit, where the 45 s test still decided,
+        this clock ran 0 probes (the first loop test already read 100 s),
+        kept nothing and rolled the stage back to the original bytes.
+        """
+        outcomes = {}
+        for step in (0.0, 100.0):
+            report, final = self._run_scene(
+                SUBSET_ORIGINAL, _subset_proposal(),
+                _guard_failing_refits_of(SUBSET_ORIGINAL, ["large"]),
+                _SteppingClock(step))
+            self._assert_mirrored_search(report)
+            outcomes[step] = self._search_outcome(report, final)
+        self.assertEqual(outcomes[100.0], outcomes[0.0])
+        self.assertEqual(outcomes[0.0]["attempts"],
+                         [(["small", "medium"], False), (["large"], True)])
+        self.assertEqual(outcomes[0.0]["stop_reason"], "search_space_exhausted")
+        self.assertEqual(outcomes[0.0]["status"], "committed")
+        self.assertNotEqual(outcomes[0.0]["svg"], SUBSET_ORIGINAL)
+
+    def test_block_search_is_identical_under_every_clock_step(self):
+        """Clock steps of 0, 1e-3, 2, 100 and 1e6 s per read change nothing.
+
+        32 refits where every other path breaks the guard: blocks holding a
+        broken path split, safe single paths are kept, and the 24-probe cap
+        ends the search with blocks left.  Every clock gives the same SVG
+        bytes, attempts and stop reason.  At the parent commit the 2 s clock
+        cut the search in the middle, after 22 probes with 5 blocks kept and
+        4 left, and committed other bytes; the 100 s and 1e6 s clocks ran 0
+        probes and rolled the stage back.
+        """
+        original, candidate, details = _many_refit_scene(32)
+        broken = [item["id"] for index, item in enumerate(details) if index % 2]
+        guard = _guard_failing_refits_of(original, broken)
+        outcomes = {}
+        for step in (0.0, 1e-3, 2.0, 100.0, 1e6):
+            report, final = self._run_scene(
+                original, _subset_proposal(candidate, details), guard,
+                _SteppingClock(step))
+            self._assert_mirrored_search(report)
+            outcomes[step] = self._search_outcome(report, final)
+        for step, outcome in outcomes.items():
+            with self.subTest(step=step):
+                self.assertEqual(outcome, outcomes[0.0])
+        reference = outcomes[0.0]
+        self.assertEqual(len(reference["attempts"]), 24)
+        self.assertEqual(reference["stop_reason"], "probe_cap")
+        self.assertEqual(reference["status"], "committed")
+        kept = [ids for ids, accepted in reference["attempts"] if accepted]
+        self.assertEqual(len(kept), 6)
+        self.assertNotEqual(reference["svg"], original)
+
+    def test_an_iteration_without_a_probe_still_ends_the_search(self):
+        """A block that would restore nothing splits without a probe.
+
+        Six refits; a candidate fails while it refits p02, or refits p05
+        without p03, so every prefix probe fails and the block search runs.
+        The first block (p05, p04, p03) passes and is kept.  The second
+        (p02, p01, p00) would leave nothing to restore, the full proposal
+        that already failed, so it splits without a probe.  Then p02 fails
+        alone, p01 and p00 pass, and no block is left.  Same probes, stop
+        reason and bytes under a frozen clock and under one adding 1e6 s
+        per read; at the parent commit the latter stopped the search before
+        its first probe and rolled the stage back.
+        """
+        original, candidate, details = _many_refit_scene(6)
+        source = {node.get("id"): node.get("d")
+                  for node in ET.fromstring(original).iter() if node.get("id")}
+
+        def guard(_before, after, *_args, **_kwargs):
+            refit = {node.get("id")
+                     for node in ET.fromstring(Path(after).read_bytes()).iter()
+                     if node.get("id") and node.get("d") != source[node.get("id")]}
+            result = _render_guard()
+            result["alpha_topology"] = {"accepted": not (
+                "p02" in refit or ("p05" in refit and "p03" not in refit))}
+            return result
+
+        outcomes = {}
+        for step in (0.0, 1e6):
+            report, final = self._run_scene(
+                original, _subset_proposal(candidate, details), guard,
+                _SteppingClock(step))
+            search = self._assert_mirrored_search(report)
+            self.assertEqual(search["remaining_block_count"], 0)
+            outcomes[step] = self._search_outcome(report, final)
+        self.assertEqual(outcomes[1e6], outcomes[0.0])
+        self.assertEqual(outcomes[0.0]["attempts"],
+                         [(["p00", "p01", "p02"], True), (["p00", "p01"], False),
+                          (["p02"], True)])
+        self.assertEqual(outcomes[0.0]["stop_reason"], "search_space_exhausted")
+        self.assertEqual(outcomes[0.0]["status"], "committed")
+        refit = {node.get("id"): node.get("d")
+                 for node in ET.fromstring(candidate).iter() if node.get("id")}
+        final = {node.get("id"): node.get("d")
+                 for node in ET.fromstring(outcomes[0.0]["svg"]).iter() if node.get("id")}
+        self.assertEqual(final, {**refit, "p02": source["p02"]})
+
+    def test_probe_cap_decides_under_every_clock(self):
+        """The 32-refit scene whose every probe fails, under each clock step.
+
+        Exactly 24 probes and probe_cap every time.  At the parent commit the
+        100 s and 1e6 s clocks stopped it before its first probe.
+        """
+        original, candidate, details = _many_refit_scene(32)
+        failed = _render_guard()
+        failed["alpha_topology"] = {"accepted": False}
+        for step in (0.0, 1e-3, 100.0, 1e6):
+            with self.subTest(step=step):
+                report, final = self._run_scene(
+                    original, _subset_proposal(candidate, details), failed,
+                    _SteppingClock(step))
+                search = self._assert_mirrored_search(report)
+                self.assertEqual(len(search["attempts"]), 24)
+                self.assertGreater(search["remaining_block_count"], 0)
+                self.assertEqual(search["stop_reason"], "probe_cap")
+                self.assertEqual(final, original)
 
     def test_boundary_only_probe_commits_safer_lower_anchor_candidate(self):
         """A lone boundary culprit may replace, never weaken, a safe prefix."""

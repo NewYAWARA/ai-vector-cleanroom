@@ -502,8 +502,8 @@
     },
     {
       "path": "tests/run_designer_benchmark.py",
-      "sha256": "254FF8554F2696CF21C6A847A39943B3518C83418D049BB92826F3EFEA7E2EF7",
-      "size": 75421
+      "sha256": "FB5C323FC3B3820484389700ECEA5217539698FA44767B5EB630838398006F70",
+      "size": 75745
     },
     {
       "path": "tests/run_highres_test.bat",
@@ -607,8 +607,8 @@
     },
     {
       "path": "tests/test_curve_refit_transaction.py",
-      "sha256": "E79861D2EB8F496BD9DE71EE9C5616F64CF617620EFB2B362D9E53F09FF7189C",
-      "size": 94396
+      "sha256": "FA8EC420FCB10D3B4664D6E47E083734AB3C7599F430AA00585E929CD67D5C28",
+      "size": 104250
     },
     {
       "path": "tests/test_designer_benchmark.py",
@@ -912,8 +912,8 @@
     },
     {
       "path": "vector_cleanroom.py",
-      "sha256": "517678F71763C0345E9B235751780B012ACDA96B0145B00F37B6FD76C65AC126",
-      "size": 302767
+      "sha256": "1A5AAD9A8E290BB6D89572F614C27C8B34F7ECA5B084CC6A9ACA2CC876C12F4A",
+      "size": 302754
     },
     {
       "path": "workbench.bat",

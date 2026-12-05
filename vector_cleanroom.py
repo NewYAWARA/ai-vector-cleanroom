@@ -3535,6 +3535,12 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
             # probe and poison all of them. Test bounded blocks against the
             # frozen original, accumulating only globally verified changes.
             # This changes the search, never the geometry/render/source gates.
+            # Only the probe cap ends a search that still has blocks, so the
+            # same input gives the same blocks and bytes however busy the
+            # machine is.  Blocks only split, so the iterations that probe
+            # nothing are bounded too.  Elapsed time is recorded, never
+            # consulted; a supervised job's hard time limit stops the whole
+            # job instead, never a part of this search.
             if (selected is None and isinstance(fallback, dict)
                     and fallback.get("reason") == "no_guard_passing_partial_candidate"
                     and len(ranking) > 1):
@@ -3542,8 +3548,7 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
                 search_started = time.monotonic()
                 search = {"policy": "bounded_divide_and_keep_verified_blocks",
                           "maximum_probes": CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES,
-                          "search_budget_seconds": 45,
-                          "one_probe_and_final_revalidation_may_overrun_budget": True,
+                          "wall_clock_policy": "recorded_only",
                           "attempts": [], "status": "searching",
                           "optimality_proven": False}
                 fallback["bounded_subset_search"] = search
@@ -3554,8 +3559,7 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
                     kept = set()
                     last_verified = None
                     while (pending and len(search["attempts"])
-                           < CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES
-                           and time.monotonic() - search_started < 45):
+                           < CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES):
                         block = pending.pop(0)
                         trial_kept = kept | set(block)
                         restore = [identifier for identifier in ranking_ids
@@ -3575,15 +3579,9 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
                             middle = len(block) // 2
                             pending[0:0] = [block[:middle], block[middle:]]
                     search["remaining_block_count"] = len(pending)
-                    # Which loop condition ended the search, from the state
-                    # the loop left behind (report only).
-                    if not pending:
-                        search["stop_reason"] = "search_space_exhausted"
-                    elif (len(search["attempts"])
-                          >= CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES):
-                        search["stop_reason"] = "probe_cap"
-                    else:
-                        search["stop_reason"] = "wall_clock_budget"
+                    # Which loop condition ended the search (report only).
+                    search["stop_reason"] = ("probe_cap" if pending
+                                             else "search_space_exhausted")
                     if kept and last_verified is not None:
                         restore = [identifier for identifier in ranking_ids
                                    if identifier not in kept]

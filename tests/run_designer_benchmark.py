@@ -639,7 +639,8 @@ DETERMINISTIC_LIMITS = {
     "budget_exhausted": "a supervised job's 16-candidate cap, no clock (execution_control)",
 }
 LOAD_DEPENDENT_LIMITS = {
-    "curve_refit_wall_clock": "curve-refit block search cut by its 45 s clock",
+    "curve_refit_wall_clock": ("curve-refit block search cut by its old 45 s clock; only reports written "
+                               "before its wall_clock_policy became recorded_only"),
     "curve_refit_subset_search_cut_short": ("rows.json of an older harness: curve-refit search left blocks, "
                                             "cap and clock not told apart"),
     "wall_clock_budget": "any other record whose stop_reason or reason is wall_clock_budget",
@@ -674,7 +675,10 @@ def curve_refit_stop_reason(record):
     pending, fewer than the cap's probes had run and its 45 s clock allowed,
     so: no block left means search_space_exhausted; blocks left after the cap
     means probe_cap; blocks left with fewer probes means wall_clock_budget.
-    None when the record cannot tell (no remaining_block_count).
+    None when the record cannot tell (no remaining_block_count).  A search
+    whose wall_clock_policy is "recorded_only" never consults its clock, so
+    it records search_space_exhausted, probe_cap or error; wall_clock_budget
+    comes only from reports written before that.
     """
     reason = record.get("stop_reason")
     if isinstance(reason, str):
