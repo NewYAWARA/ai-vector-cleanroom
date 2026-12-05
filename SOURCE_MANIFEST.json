@@ -297,8 +297,8 @@
     },
     {
       "path": "release/package_source_beta6.py",
-      "sha256": "C6E58F062C9FD6416002CDF66B9FC1EA22AA9A49753C690F133613AEE646947D",
-      "size": 24736
+      "sha256": "DDEBF2F00EBC24E00298EA413CC7397CF74DB57AF8AF3CEFCCBE8356066B7D18",
+      "size": 24894
     },
     {
       "path": "requirements-preview.txt",
@@ -416,6 +416,11 @@
       "size": 4729
     },
     {
+      "path": "tests/benchmark_fidelity.py",
+      "sha256": "7654FE132423E3E2136DEA3D3B18995640FBFD944EF66CB6952E6AF0074602DC",
+      "size": 100295
+    },
+    {
       "path": "tests/fixtures/line_over_fill_darkgray.png",
       "sha256": "6FC6D92044CEAE61292F1991F2E88CF6B4E659D8FAE0E15EB0571EED9FA24781",
       "size": 2680
@@ -482,8 +487,8 @@
     },
     {
       "path": "tests/generate_designer_benchmark.py",
-      "sha256": "2D7B98814CC68EB9E6A11A0BDC98C13CE1F39E70BDEEA3C788229AFCCE80515D",
-      "size": 28070
+      "sha256": "CCBA67094D53FCC5EEBDF4814F4611E62EFF0AE461C3530F40F0D4BC50BAC6A1",
+      "size": 92934
     },
     {
       "path": "tests/generate_fixtures.py",
@@ -494,6 +499,11 @@
       "path": "tests/highres_smoke.py",
       "sha256": "0AAC06B22F5F418C59AE0FB094B0CBC085888EFBAA13E1E7E1BC1E881407FCE8",
       "size": 3397
+    },
+    {
+      "path": "tests/run_designer_benchmark.py",
+      "sha256": "4D863C961191A31E69C1A6B5E86D493D143E03CCBBDD5DAC2D99552BF5499928",
+      "size": 64522
     },
     {
       "path": "tests/run_highres_test.bat",
@@ -529,6 +539,11 @@
       "path": "tests/test_auto_prepare.py",
       "sha256": "E5F8C280613F7C82DEEF7948A73EBC638E38EC709707CF1AC0D4B902B8E0B192",
       "size": 24051
+    },
+    {
+      "path": "tests/test_benchmark_fidelity.py",
+      "sha256": "B4F9182402EDE29CC92D19C8B9EE25AB6C65C9F91BDDB3EFC72B615BF9924994",
+      "size": 66654
     },
     {
       "path": "tests/test_candidate_policy.py",
@@ -597,8 +612,8 @@
     },
     {
       "path": "tests/test_designer_benchmark.py",
-      "sha256": "57714C5E0CBA5BA54074F785F6491713626582FA2D789E3EBBB7FB61C1EA4D73",
-      "size": 4159
+      "sha256": "3A297F370BAFF6F89CCA168D25C48FFC1938046CE4387A2E71AC799AAB03D3AE",
+      "size": 44718
     },
     {
       "path": "tests/test_designer_handoff.py",
@@ -754,6 +769,11 @@
       "path": "tests/test_regression.py",
       "sha256": "EB6F59C712DF7918C514B3131D925650435EDD22D4A98B3CE956ADE620A8B05A",
       "size": 36855
+    },
+    {
+      "path": "tests/test_run_designer_benchmark.py",
+      "sha256": "23D625296E140D6CA1E441B430EC7703B0AB525D85402E9E6C5AC9354810B7A1",
+      "size": 50264
     },
     {
       "path": "tests/test_scene_graph_postprocess.py",
