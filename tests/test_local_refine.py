@@ -81,6 +81,9 @@ class LocalRefineTests(unittest.TestCase):
         self.assertEqual(report["local_refine_validation"]["full_image_scores"], "invalidated")
         state = json.loads((derived / "handoff_state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["decisions"], {"target": "review", "object-locked": "keep"})
+        # The page needs the new version's own state to carry marks changed during the run.
+        self.assertEqual((result["svg_sha256"], result["revision"], result["decisions"]),
+                         (state["svg_sha256"], state["revision"], state["decisions"]))
         self.assertEqual((derived / "source_reference.png").read_bytes(), originals[self.source])
         self.assertEqual(report["local_refine_history"][0]["member_ids"], ["target"])
         self.assertGreater(result["summary"]["anchors_removed"], 0)

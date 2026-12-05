@@ -209,6 +209,37 @@ console.log('handoff state transitions passed');
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn('state transitions passed', run.stdout)
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is needed to execute browser-state tests')
+    def test_marks_changed_during_a_run_carry_into_the_new_version_except_unseen_acceptance(self):
+        script = _STATE_JS + r'''
+const assert=require('node:assert/strict');
+const snapshot={a:'review',b:'redraw',c:'keep',d:'review'};
+const server={a:'review',b:'redraw',c:'keep',d:'review'};
+// Nothing changed on the page: the new version's own marks are used as they are.
+assert.deepEqual(carryHandoffChanges(snapshot,{...snapshot},server,['a']),{decisions:server,changed:0});
+// Marks changed during the run win over the start-of-run marks, including on rebuilt objects.
+assert.deepEqual(carryHandoffChanges(snapshot,{a:'redraw',b:'review',c:'keep',d:'keep'},server,['a','b']),
+                 {decisions:{a:'redraw',b:'review',c:'keep',d:'keep'},changed:3});
+// A mark changed and changed back is not a change; the new version's own mark stands.
+assert.deepEqual(carryHandoffChanges(snapshot,{...snapshot},{...server,a:'redraw'},['a']),
+                 {decisions:{...server,a:'redraw'},changed:0});
+// Accepting an object whose geometry the new version rebuilt is not carried.
+assert.equal(carryHandoffChanges(snapshot,{...snapshot,a:'keep'},server,['a']),null);
+// Objects that do not exist in the new version are never invented.
+const carried=carryHandoffChanges({...snapshot,gone:'review'},{...snapshot,gone:'keep'},server,[]);
+assert.equal(Object.hasOwn(carried.decisions,'gone'),false);assert.equal(carried.changed,0);
+// Malformed input fails closed so the page keeps the old version open.
+assert.equal(carryHandoffChanges(snapshot,{...snapshot,a:'bad'},server,[]),null);
+assert.equal(carryHandoffChanges(snapshot,snapshot,{...server,a:'bad'},[]),null);
+assert.equal(carryHandoffChanges(snapshot,snapshot,null,[]),null);
+assert.equal(carryHandoffChanges(snapshot,snapshot,['review'],[]),null);
+console.log('carry checks passed');
+'''
+        run = subprocess.run([shutil.which('node'), '-e', script], text=True, encoding='utf-8',
+                             capture_output=True, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('carry checks passed', run.stdout)
+
     @unittest.skipUnless(shutil.which('node'), 'Node is needed for JavaScript syntax validation')
     def test_generated_javascript_parses(self):
         page = self.page()

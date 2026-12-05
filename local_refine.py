@@ -419,8 +419,8 @@ def refine_result(output_root, payload, *, lock):
         for unit in manifest["objects"]:
             if changed.intersection(unit["member_ids"]):
                 new_decisions[unit["id"]] = "review"
-        save_decisions(work, {"result": new_name, "svg_sha256": after_manifest["svg_sha256"],
-                              "decisions": new_decisions, "revision": None})
+        new_state = save_decisions(work, {"result": new_name, "svg_sha256": after_manifest["svg_sha256"],
+                                          "decisions": new_decisions, "revision": None})
         # After the initial revision snapshot, only this short recheck and
         # atomic directory publish hold the UI lock. Compute never does.
         with lock:
@@ -437,7 +437,10 @@ def refine_result(output_root, payload, *, lock):
     return {"url": "/handoff?result=" + urllib.parse.quote(new_name),
             "summary": {"changed_objects": sum(bool(changed.intersection(unit["member_ids"])) for unit in manifest["objects"]),
                         "changed_paths": len(changed), "anchors_removed": evidence["anchors_removed"],
-                        "status": "manual_review", "source_image_quality": "not_revalidated"}}
+                        "status": "manual_review", "source_image_quality": "not_revalidated"},
+            # Lets the page carry marks changed during the run into the new version.
+            "svg_sha256": new_state["svg_sha256"], "revision": new_state["revision"],
+            "decisions": new_state["decisions"]}
 
 
 if __name__ == "__main__":

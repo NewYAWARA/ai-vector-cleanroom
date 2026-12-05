@@ -87,8 +87,8 @@
     },
     {
       "path": "auto_prepare.py",
-      "sha256": "F4121A5FD2EA7B046887F9D153C8E7B7769ADF10EDB2BCAFD38448B0F3648AF9",
-      "size": 36839
+      "sha256": "B2F08F4258ECC9DDD740822C2101C1DEFAB5CF76171E03F816359554D3D6CE39",
+      "size": 37495
     },
     {
       "path": "clean.bat",
@@ -147,13 +147,13 @@
     },
     {
       "path": "docs/USER_GUIDE.en.md",
-      "sha256": "935DE5C5F2A1915FC096C4D3C4F807355AF7CBF61218F5885A87CCD3C8479FF4",
-      "size": 26615
+      "sha256": "3351BBDB40493CE28CBD8FACA5B1FBB860AFC5632ACF997D2E101E2249995052",
+      "size": 27023
     },
     {
       "path": "docs/USER_GUIDE.md",
-      "sha256": "95D6BA4A9AD53B2C80A4AE1D9B4FCCB5CED85DD4E56603D6C6B7B76CB5E72403",
-      "size": 20562
+      "sha256": "EFB1ED2F6F1F796E240279A0DE61B7BD7FA335682574C6A74C8FD719C90204D0",
+      "size": 20901
     },
     {
       "path": "editability_audit.py",
@@ -227,8 +227,8 @@
     },
     {
       "path": "handoff_page.py",
-      "sha256": "CC4D6DD6B08A76BFE5ABDAB43DE7B93FA2C4875DFEB64439C3984F8DC9482DB1",
-      "size": 66219
+      "sha256": "F875B430320A150142D50291C0565AAED9F12C3D0D02564499389581B151664C",
+      "size": 68425
     },
     {
       "path": "handoff_service.py",
@@ -247,8 +247,8 @@
     },
     {
       "path": "local_refine.py",
-      "sha256": "98DDAFC389A3D9BA669747DC113EE518A5C89C902F26B74BACA4E4B041F8EE8D",
-      "size": 25699
+      "sha256": "579ABD1D7DFD963FDB699FB02F8CD87BEAF03022D8767BCA185B9738117792F7",
+      "size": 25943
     },
     {
       "path": "native_geometry_contract.py",
@@ -527,8 +527,8 @@
     },
     {
       "path": "tests/test_auto_prepare.py",
-      "sha256": "F16FDA4D7E9A15715C8E16C71891C403805A024BE54D6A0CF196EED4DD4DE226",
-      "size": 22267
+      "sha256": "E5F8C280613F7C82DEEF7948A73EBC638E38EC709707CF1AC0D4B902B8E0B192",
+      "size": 24051
     },
     {
       "path": "tests/test_candidate_policy.py",
@@ -702,8 +702,8 @@
     },
     {
       "path": "tests/test_handoff_page.py",
-      "sha256": "32AB2175A1332F92FB48C986D64F6D657D8B39F8846DB4DAC8DC2375AFFE2E53",
-      "size": 31453
+      "sha256": "00592B7D46548A11F7037D06B8699D0AC67A00F08C89B58E0A57AEE148FA1A4F",
+      "size": 33672
     },
     {
       "path": "tests/test_handoff_service.py",
@@ -717,8 +717,8 @@
     },
     {
       "path": "tests/test_local_refine.py",
-      "sha256": "CE7D13AA52D476B782471A0E058A39DB42E4F11DD4E87E267B41C498ECF62720",
-      "size": 15778
+      "sha256": "148C5BBFC8586CDF4F965842AC1E2110BE44CBEA5E965624643BEBB6588D08A2",
+      "size": 16047
     },
     {
       "path": "tests/test_native_geometry_contract.py",

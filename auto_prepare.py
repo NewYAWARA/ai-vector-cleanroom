@@ -625,9 +625,14 @@ def prepare_result(output_root, payload, *, lock):
         new_report["native_primitives"] = sum(new_report[key] for key in native_keys)
         _build_recolor_artifacts(staged, staged / (base + "_vector.svg"), new_report)
         (staged / "report.json").write_text(json.dumps(new_report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-        new_decisions = {unit["id"]: ("review" if unit["status"] == "improved" else decisions[unit["id"]]) for unit in units}
-        save_decisions(work, {"result": new_name, "svg_sha256": after_manifest["svg_sha256"],
-                             "decisions": new_decisions, "revision": None})
+        # The designer's marks travel to the new version unchanged. Accepted
+        # units are never attempted (keep_locked). A unit marked for manual work
+        # stays marked when its anchors were reduced: a paint and topology
+        # preserving reduction cannot answer why it was marked, and resetting it
+        # to review would make the designer find and mark it again.
+        new_decisions = {unit["id"]: decisions[unit["id"]] for unit in units}
+        new_state = save_decisions(work, {"result": new_name, "svg_sha256": after_manifest["svg_sha256"],
+                                          "decisions": new_decisions, "revision": None})
         with lock:
             validate_payload_revision(folder, payload)
             for path, expected in originals.items():
@@ -639,7 +644,11 @@ def prepare_result(output_root, payload, *, lock):
             if destination.exists():
                 raise ValueError("結果名稱衝突")
             staged.rename(destination)
-    return {"url": "/handoff?result=" + urllib.parse.quote(new_name), "summary": summary, "units": units}
+    # The new version's fingerprint, saved revision and marks let the page carry
+    # marks the designer changed while this ran into that version's local draft.
+    return {"url": "/handoff?result=" + urllib.parse.quote(new_name), "summary": summary, "units": units,
+            "svg_sha256": new_state["svg_sha256"], "revision": new_state["revision"],
+            "decisions": new_state["decisions"]}
 
 
 if __name__ == "__main__":

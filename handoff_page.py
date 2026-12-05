@@ -299,6 +299,24 @@ function mergeOtherHandoffDraft(data,latest,writerId,decisions,backups,pending){
   }
   return pending;
 }
+function carryHandoffChanges(snapshot,current,server,rebuilt){
+  // Marks changed on this page while a new version was being built, laid over
+  // that version's saved marks. Objects absent there are not invented. An
+  // acceptance given to geometry the new version rebuilt is not carried: the
+  // designer never saw that geometry, so the caller keeps the old page open.
+  const plain=value=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
+  if(!plain(snapshot)||!plain(current)||!plain(server))return null;
+  const actions=['keep','review','redraw'],redone=new Set(Array.isArray(rebuilt)?rebuilt:[]);
+  const decisions={};let changed=0;
+  for(const id of Object.keys(server)){
+    if(!actions.includes(server[id]))return null;
+    const mine=Object.hasOwn(current,id)&&Object.hasOwn(snapshot,id)&&current[id]!==snapshot[id];
+    if(mine&&(!actions.includes(current[id])||(current[id]==='keep'&&redone.has(id))))return null;
+    decisions[id]=mine?current[id]:server[id];
+    if(decisions[id]!==server[id])changed++;
+  }
+  return {decisions,changed};
+}
 function handoffBoundsContained(box,start,end){
   if(!Array.isArray(box)||box.length!==4||!box.every(Number.isFinite)||box[2]<0||box[3]<0)return false;
   const x=Math.min(start[0],end[0]),y=Math.min(start[1],end[1]);
@@ -625,6 +643,21 @@ async function request(kind,extra={}){
  }
  return {result,snapshot};
 }
+function carryToNewVersion(result,snapshot,rebuilt){
+ // True when opening the new version loses nothing: no mark changed here after
+ // the request started, or those marks were stored as that version's local
+ // draft, which it restores as unsaved changes for the designer to save.
+ if(JSON.stringify(snapshot)===JSON.stringify(state.decisions))return true;
+ const carried=carryHandoffChanges(snapshot,state.decisions,result.decisions,rebuilt);
+ if(!carried||typeof result.svg_sha256!=='string'||typeof result.revision!=='string')return false;
+ if(!carried.changed)return true;
+ let name=null;try{name=new URL(result.url,location.href).searchParams.get('result');}catch(_){name=null;}
+ if(!name)return false;
+ try{localStorage.setItem('aivc.handoff.v1:'+result.svg_sha256+':'+name,JSON.stringify({schema:'aivc.handoff-draft/v2',
+   writerId:draftWriterId,...makeHandoffDraft(result.svg_sha256,result.revision,carried.decisions),backups:[],pendingDraft:null}));}
+ catch(_){return false;}
+ return true;
+}
 function updateRefineButton(){const eligible=selected.size>0&&[...selected].every(id=>state.decisions[id]!=='keep');$('refineButton').disabled=busy||!eligible;$('refineBudget').disabled=busy;$('prepareButton').disabled=busy||objects.every(o=>state.decisions[o.id]==='keep');}
 function busyButtons(value){busy=value;$('saveButton').disabled=value;$('exportButton').disabled=value;updateRefineButton();renderDraftNotice();}
 async function save(){if(busy)return;busyButtons(true);$('saveButton').textContent='儲存中…';
@@ -654,7 +687,7 @@ async function refineSelection(){
   if(!result.url||destination.origin!==location.origin||!/^https?:$/.test(destination.protocol))throw new Error('工作台未回傳可開啟的新版本。');
   // Preserve the old page's decisions; the server carries the submitted snapshot into the derivative.
   storageSave();
-  if(JSON.stringify(snapshot)!==JSON.stringify(state.decisions)){
+  if(!carryToNewVersion(result,snapshot,ids)){
    message('新版本已建立。簡化期間你更新了判斷，因此先保留目前頁面；新版本使用開始簡化時的判斷。');
    const link=element('a','','開啟簡化的新版本');link.href=destination.href;link.target='_blank';link.rel='noopener';$('statusMessage').append(link);
   }else {allowNavigation=true;location.assign(destination.href);}
@@ -699,12 +732,13 @@ async function prepareWhole(){
   if(result.url===null){message('檢查完成，沒有找到能安全減點的地方；原圖稿保持原狀。');return;}
   const destination=new URL(result.url,location.href);
   if(!result.url||destination.origin!==location.origin||!/^https?:$/.test(destination.protocol))throw new Error('工作台未回傳可開啟的新版本。');
-  if(JSON.stringify(snapshot)!==JSON.stringify(state.decisions)){
+  const rebuilt=(Array.isArray(result.units)?result.units:[]).filter(unit=>unit&&unit.status==='improved').map(unit=>String(unit.id));
+  if(!carryToNewVersion(result,snapshot,rebuilt)){
    message('整理完成。期間你更新了判斷，因此先保留目前頁面；新版本使用開始整理時的判斷。');
    const link=element('a','','開啟整理完成的新版本');link.href=destination.href;link.target='_blank';link.rel='noopener';$('statusMessage').append(link);
   }else{allowNavigation=true;location.assign(destination.href);}
  }catch(error){message('自動整理未完成：'+error.message,true);}
- finally{clearInterval(timer);busyButtons(false);$('prepareButton').textContent='自動整理整張圖';$('prepareProgress').textContent='整理會另存新版本；已採用物件保持原狀。';}
+ finally{clearInterval(timer);busyButtons(false);$('prepareButton').textContent='自動整理整張圖';$('prepareProgress').textContent='整理會另存新版本；已採用物件保持原狀，交人工標記也會保留。';}
 }
 $('saveButton').onclick=save;$('exportButton').onclick=exportPackage;
 $('refineButton').onclick=refineSelection;

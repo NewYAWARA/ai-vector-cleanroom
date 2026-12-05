@@ -82,11 +82,36 @@ class AutoPrepareTests(unittest.TestCase):
         self.assertFalse(result['summary']['human_time_saving_validated'])
         self.assertEqual(result['summary']['anchors_removed'], 6)
         state = json.loads((derived / 'handoff_state.json').read_text(encoding='utf-8'))
-        self.assertEqual(state['decisions'], {'target': 'review', 'object-locked': 'keep'})
+        # The reduced unit keeps the designer's manual-work mark; keep stays locked.
+        self.assertEqual(state['decisions'], {'target': 'redraw', 'object-locked': 'keep'})
+        self.assertEqual((result['svg_sha256'], result['revision'], result['decisions']),
+                         (state['svg_sha256'], state['revision'], state['decisions']))
         a = ET.fromstring(normalized_svg_text(self.svg))
         b = ET.parse(next(derived.glob('*_vector.svg'))).getroot()
         self.assertEqual(ET.tostring(prepare._by_id(a)['object-locked']), ET.tostring(prepare._by_id(b)['object-locked']))
         self.assertEqual(prepare._by_id(b)['target'].get('fill'), '#126b45')
+
+    def test_every_designer_mark_survives_whether_or_not_its_unit_changed(self):
+        self._svg(extra=f'<path id="second" d="{DENSE}" fill="purple"/>'
+                        f'<path id="third" d="{DENSE}" fill="teal"/>'
+                        f'<path id="skipped" d="{DENSE}" fill="olive"/>')
+        payload = self._payload()
+        payload['decisions'].update({'target': 'redraw', 'second': 'review', 'third': 'redraw', 'skipped': 'redraw'})
+
+        def worker(request, timeout):
+            if request['member_id'] == 'skipped':
+                return {'status': 'skipped', 'reason': 'no_safe_reduction'}
+            return self._worker(request, timeout)
+        result = self._run(payload, worker)
+        statuses = {unit['id']: unit['status'] for unit in result['units']}
+        self.assertEqual(statuses, {'target': 'improved', 'object-locked': 'skipped', 'second': 'improved',
+                                    'third': 'improved', 'skipped': 'skipped'})
+        state = json.loads((self._derived(result) / 'handoff_state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['decisions'], payload['decisions'])
+        self.assertEqual(result['decisions'], payload['decisions'])
+        # The new version really changed the marked geometry; only the marks are carried.
+        derived = prepare._by_id(ET.parse(next(self._derived(result).glob('*_vector.svg'))).getroot())
+        self.assertEqual([derived[key].get('d') for key in ('target', 'third', 'skipped')], [SIMPLE, SIMPLE, DENSE])
 
     def test_original_only_identity_is_retained(self):
         self.reference.unlink()
