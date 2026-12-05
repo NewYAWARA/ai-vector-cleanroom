@@ -121,7 +121,7 @@ class DesignerCorpusTests(unittest.TestCase):
 
     def test_new_suites_have_unique_ids_and_declared_object_groups(self):
         suites = all_cases()
-        self.assertEqual(len(suites["composite"]), 10)
+        self.assertEqual(len(suites["composite"]), 11)
         self.assertEqual(len(suites["counterexamples"]), 8)
         ids = [case["id"] for cases in suites.values() for case in cases]
         self.assertEqual(len(ids), len(set(ids)))
@@ -420,7 +420,7 @@ class DesignerCorpusTests(unittest.TestCase):
                          {name: (128, 384) for name in ("standard", "adversarial", "composite", "counterexamples")})
         self.assertEqual(SUITES["composite"]["variants"], DEGRADED_VARIANTS)
         with tempfile.TemporaryDirectory() as folder:
-            for suite, count in (("composite", 10), ("counterexamples", 8)):
+            for suite, count in (("composite", 11), ("counterexamples", 8)):
                 manifest = generate(Path(folder) / suite, widths=(128,), suite=suite)
                 self.assertEqual((manifest["suite"], manifest["case_count"], manifest["raster_count"]), (suite, count, count))
                 self.assertEqual(manifest["degraded_variants"], [])  # degraded copies derive from the 384 px raster

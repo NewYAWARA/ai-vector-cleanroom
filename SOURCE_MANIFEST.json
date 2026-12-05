@@ -487,8 +487,8 @@
     },
     {
       "path": "tests/generate_designer_benchmark.py",
-      "sha256": "CCBA67094D53FCC5EEBDF4814F4611E62EFF0AE461C3530F40F0D4BC50BAC6A1",
-      "size": 92934
+      "sha256": "C29FF42995377883CE538303DCF3B6C37E2DDBCBA0C6EA474E96D6E9008CC518",
+      "size": 94755
     },
     {
       "path": "tests/generate_fixtures.py",
@@ -612,7 +612,7 @@
     },
     {
       "path": "tests/test_designer_benchmark.py",
-      "sha256": "3A297F370BAFF6F89CCA168D25C48FFC1938046CE4387A2E71AC799AAB03D3AE",
+      "sha256": "2D7617F10B229103319FAC813CBFFE66D2139C5FD71AAE35BAB98CFFF40A3E53",
       "size": 44718
     },
     {

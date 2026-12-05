@@ -217,8 +217,24 @@ def adversarial_cases():
     ]
 
 
+def _wordmark(paint):
+    """Six thin letter-like glyphs: H (stems and bar) and N (stems and a diagonal), no enclosed holes."""
+    strokes = []
+    for index in range(6):
+        x = 41.5 + 29.4 * index
+        strokes += [f'<rect x="{_num(x)}" y="148.6" width="2.7" height="38" fill="{paint}"/>',
+                    f'<rect x="{_num(x + 14.6)}" y="148.6" width="2.7" height="38" fill="{paint}"/>']
+        if index % 2:
+            strokes.append(f'<rect x="{_num(x + 0.05)}" y="148.6" width="2.6" height="40.7" fill="{paint}" '
+                           f'transform="rotate(-21 {_num(x + 1.35)} 148.6)"/>')
+        else:
+            strokes.append(f'<rect x="{_num(x)}" y="{_num(165.2 + 0.31 * index)}" width="17.3" height="2.5" '
+                           f'fill="{paint}"/>')
+    return "".join(strokes)
+
+
 def composite_cases():
-    """Ten multi-object designs: badges, icons, occlusion, rotation and shared paints."""
+    """Eleven multi-object designs: badges, icons, occlusion, rotation and shared paints."""
     rays = "".join(
         f'<path d="M{_num(128 + 60 * math.cos(a))} {_num(128 + 60 * math.sin(a))} '
         f'L{_num(128 + 96 * math.cos(a))} {_num(128 + 96 * math.sin(a))}" fill="none" stroke="#e9a23b" '
@@ -314,6 +330,16 @@ def composite_cases():
             tasks=[("recolor", 2, "Recolour the top-right square; the same-colour bottom-left square should be "
                                   "selectable together via Select Same Fill."),
                    ("edit_radius", 1, "Change the top-left square corner radius.")]),
+        _case("c11_wordmark", "Gradient emblem with a thin wordmark", [
+            '<circle cx="128" cy="76" r="46" fill="url(#emblem)"/>', _wordmark("#23466e"),
+            '<rect x="38.4" y="198.7" width="179.2" height="2.3" fill="#23466e"/>'],
+            defs='<defs><linearGradient id="emblem" x1="84" y1="30" x2="172" y2="122" gradientUnits="userSpaceOnUse">'
+                 '<stop offset="0" stop-color="#d9e8f6"/><stop offset="1" stop-color="#23466e"/></linearGradient></defs>',
+            properties=["every wordmark stroke keeps the one design paint", "underline is one straight bar in that paint",
+                        "emblem is a linear gradient disc"],
+            ambiguity="The thin strokes use the gradient's dark end, so their antialias rims fall on the emblem's tints.",
+            tasks=[("recolor", 2, "Recolour the wordmark; all its strokes share one paint."),
+                   ("recolor", 3, "Recolour the underline."), ("edit_radius", 1, "Change the emblem radius.")]),
     ]
 
 
