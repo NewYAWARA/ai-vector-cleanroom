@@ -534,6 +534,80 @@ def _unique_id(root, wanted):
     return candidate
 
 
+# Inherited paint properties. A whole-scene container that sets nothing else
+# (besides identifiers and data/label annotations) can be removed by copying
+# these onto its direct children; inheritance then resolves to the same values.
+_INHERITED_PAINT = frozenset({
+    "fill", "fill-rule", "fill-opacity", "stroke", "stroke-width", "stroke-opacity",
+    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
+    "stroke-dashoffset", "clip-rule", "color", "paint-order", "shape-rendering"})
+_CONTAINER_ANNOTATIONS = frozenset({"id", "{" + INK + "}label", "{" + INK + "}groupmode"})
+_INHERITING_KEYWORDS = frozenset({"inherit", "unset", "revert", "revert-layer"})
+
+
+def _lift_scene_containers(root):
+    """Splice root-level groups that only wrap the entire scene.
+
+    Illustrator opens each SVG <g> as a group (Inkscape layer markup included)
+    and its Selection tool picks the outermost group under the cursor; other
+    editors do the same for ordinary groups. A container holding every drawable
+    is therefore picked by every click and marquee, i.e. the whole artwork, so
+    no single object can be selected without ungrouping or isolation first.
+    The container has no rendering role: its children move into the root at
+    its position, so the document and paint order of every drawable is
+    unchanged. Inherited paint properties are copied onto direct children that
+    do not set them. A container with any other attribute (opacity, transform,
+    clip-path, mask, filter, style, class, display, ...) is kept, as is one
+    whose children defer to it through inherit/unset; object groups inside it
+    are never touched.
+    """
+    lifted = []
+    for _ in range(8):
+        parents = {child: parent for parent in root.iter() for child in parent}
+        scene = [element for element in root.iter()
+                 if _local(element.tag) in DRAWABLE and not _inside_defs(element, parents)]
+        container = next((child for child in root if _local(child.tag) == "g" and scene
+                          and {id(element) for element in scene} <= {id(item) for item in child.iter()}),
+                         None)
+        if container is None or (container.text or "").strip():
+            break
+        copied, annotations, blocking = {}, [], []
+        for key, value in container.attrib.items():
+            if key in _CONTAINER_ANNOTATIONS or (not key.startswith("{") and key.startswith("data-")):
+                annotations.append(key)
+            elif key in _INHERITED_PAINT:
+                copied[key] = value
+            else:
+                blocking.append(key)
+        children = list(container)
+        if blocking or any(_css_value(source.get(key, "")) in _INHERITING_KEYWORDS
+                           for child in children for source in (child.attrib, _style(child))
+                           for key in copied):
+            break
+        # A paint-role annotation travels with the paint it describes, as on the
+        # leaves of a flattened scene graph; children with their own paint keep theirs.
+        roles = {key: container.get("data-paint-role-" + key) for key in copied
+                 if container.get("data-paint-role-" + key) is not None}
+        for child in children:
+            for key, value in copied.items():
+                if key not in child.attrib:
+                    child.set(key, value)
+                    if key in roles:
+                        child.attrib.setdefault("data-paint-role-" + key, roles[key])
+        position = list(root).index(container)
+        root.remove(container)
+        for offset, child in enumerate(children):
+            root.insert(position + offset, child)
+        if children and container.tail and not children[-1].tail:
+            children[-1].tail = container.tail
+        carried = {"data-paint-role-" + key for key in roles}
+        lifted.append({"id": container.get("id"), "children": len(children),
+                       "copied_paint_attributes": sorted(copied),
+                       "carried_paint_roles": sorted(carried),
+                       "dropped_annotations": sorted(_local(key) for key in annotations if key not in carried)})
+    return lifted
+
+
 def _atomic_write(path, payload):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".handoff-", delete=False) as handle:
         temporary = Path(handle.name)
@@ -569,6 +643,13 @@ def export_handoff(svg_path, source_png, decisions, output_dir, *, expected_sha2
     inputs = {Path(svg_path).resolve(), Path(source_png).resolve()}
     if any(path in inputs for path in paths.values()):
         raise ValueError("Handoff outputs must not overwrite the source SVG or reference PNG")
+    # Units, decisions and hints above were computed on the unchanged input.
+    # Only the exported trees lose a whole-scene wrapper, so a click in the
+    # editor reaches the same unit the handoff page lists.
+    lifted_containers = _lift_scene_containers(root)
+    lifted_parents = {child: parent for parent in root.iter() for child in parent}
+    every_unit_top_level = all(lifted_parents.get(owner) is root
+                               for owner, _members in _units(root, lifted_parents))
     accepted = copy.deepcopy(root)
     accepted_parents = {child: parent for parent in accepted.iter() for child in parent}
     ownership = {}
@@ -670,6 +751,12 @@ def export_handoff(svg_path, source_png, decisions, output_dir, *, expected_sha2
                "unlocated_omitted_object_ids": [identifier for identifier in omitted if identifier not in guide_ids],
                "reference_alignment": "entire_source_png_mapped_to_svg_viewBox",
                "reference_opacity": 0.35,
+               "selection_structure": {
+                   "lifted_scene_containers": lifted_containers,
+                   "every_unit_is_top_level": every_unit_top_level,
+                   "note": ("Whole-scene wrapper groups were spliced into the root in place; drawing order and "
+                            "appearance are unchanged. Object groups are kept as they were. This is a file "
+                            "structure statement, not an Illustrator import validation.")},
                "not_finished_artwork": True,
                "omitted_objects": [{**item, "decision": decisions[item["id"]]} for item in manifest["objects"] if item["id"] in omitted],
                "warnings": ["局部移除可能露出底下物件，請人工確認遮擋與露底。", "draft.svg 含點陣參考圖、隱藏候選與提示框，不是純向量完稿。",

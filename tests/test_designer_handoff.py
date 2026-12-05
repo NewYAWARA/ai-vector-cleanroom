@@ -282,6 +282,144 @@ class DesignerHandoffTests(unittest.TestCase):
             self.assertTrue(record["not_finished_artwork"])
             self.assertEqual(record["source_validation_applies_to"], "original_input_only")
 
+    def render(self, path, name):
+        from PIL import Image
+        from svg_renderer import render_svg_reference
+        target = self.base / name
+        render_svg_reference(path, target, width=200, background=None)
+        with Image.open(target) as image:
+            return image.convert("RGBA").tobytes()
+
+    def test_whole_scene_wrapper_is_lifted_so_a_click_reaches_one_object(self):
+        manifest = self.write(f'''<defs><linearGradient id="grad"><stop offset="0" stop-color="red"/>
+          <stop offset="1" stop-color="blue"/></linearGradient></defs>
+          <g id="scene-wrap" data-scene-graph-version="beta3-0.1">
+          <rect id="back" x="5" y="5" width="60" height="60" fill="#245937"/>
+          <g id="object-pair" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+             inkscape:label="pair" data-group-kind="layered-object">
+          <circle id="dot-a" cx="30" cy="30" r="12" fill="#d3a431"/>
+          <circle id="dot-b" cx="34" cy="30" r="6" fill="#ffffff"/></g>
+          <path id="front" d="M40 40L95 40L95 95Z" fill="url(#grad)"/></g>''')
+        self.assertEqual([item["id"] for item in manifest["objects"]], ["back", "object-pair", "front"])
+        result = self.export({"back": "review", "object-pair": "keep", "front": "redraw"}, manifest)
+        working = self.parse(result, "working_svg")
+        self.assertFalse(any(item.get("id") == "scene-wrap" for item in working.iter()))
+        top = [item.get("id") for item in working if item.tag in {f"{{{SVG}}}rect", f"{{{SVG}}}g", f"{{{SVG}}}path"}]
+        self.assertEqual([value for value in top if value in {"back", "object-pair", "front"}],
+                         ["back", "object-pair", "front"])
+        pair = next(item for item in working if item.get("id") == "object-pair")
+        self.assertEqual([item.get("id") for item in pair], ["dot-a", "dot-b"])
+        self.assertEqual(self.render(self.source, "source.png"),
+                         self.render(result["files"]["working_svg"], "working.png"))
+        accepted = self.parse(result, "accepted_svg")
+        self.assertEqual([item.get("id") for item in accepted if item.tag == f"{{{SVG}}}g"], ["object-pair"])
+        draft = self.parse(result, "draft_svg")
+        self.assertEqual([item.get("id") for item in draft if item.get("id") in {"back", "object-pair", "front"}],
+                         ["back", "object-pair", "front"])
+        self.assertIn("display:none", next(item for item in draft if item.get("id") == "front").get("style"))
+        handoff = json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))
+        structure = handoff["selection_structure"]
+        self.assertEqual([item["id"] for item in structure["lifted_scene_containers"]], ["scene-wrap"])
+        self.assertTrue(structure["every_unit_is_top_level"])
+
+    def test_single_paint_layer_holding_everything_moves_inherited_paint_to_children(self):
+        # A real hole (evenodd) and a real narrow white gap must survive: dropping
+        # the inherited fill-rule would fill the hole in.
+        manifest = self.write('''<g id="green" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+          inkscape:label="green" inkscape:groupmode="layer" fill="#164d34" fill-rule="evenodd"
+          data-paint-role-fill="accent-1">
+          <path id="ring" d="M10 10L60 10L60 60L10 60ZM20 20L20 50L50 50L50 20Z"/>
+          <rect id="left" x="62" y="10" width="13" height="50"/>
+          <rect id="right" x="76" y="10" width="13" height="50" fill="#ff0000"/></g>''')
+        result = self.export({identifier: "review" for identifier in ("ring", "left", "right")}, manifest)
+        working = self.parse(result, "working_svg")
+        ids = {item.get("id"): item for item in working.iter() if item.get("id")}
+        self.assertNotIn("green", ids)
+        self.assertEqual((ids["ring"].get("fill"), ids["ring"].get("fill-rule")), ("#164d34", "evenodd"))
+        self.assertEqual(ids["right"].get("fill"), "#ff0000")
+        self.assertEqual([ids[name].get("data-paint-role-fill") for name in ("ring", "left", "right")],
+                         ["accent-1", "accent-1", None])
+        self.assertEqual(self.render(self.source, "source.png"),
+                         self.render(result["files"]["working_svg"], "working.png"))
+        from PIL import Image
+        with Image.open(self.base / "working.png") as image:
+            pixels = image.convert("RGBA")
+            self.assertEqual(pixels.getpixel((70, 70))[3], 0)       # inside the true hole
+            self.assertEqual(pixels.getpixel((151, 70))[3], 0)      # inside the 1-unit gap
+            self.assertEqual(pixels.getpixel((30, 30))[3], 255)     # ring body stays filled
+        handoff = json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))
+        lifted = handoff["selection_structure"]["lifted_scene_containers"]
+        self.assertEqual(lifted[0]["copied_paint_attributes"], ["fill", "fill-rule"])
+        self.assertEqual(lifted[0]["carried_paint_roles"], ["data-paint-role-fill"])
+
+    def test_wrapper_whose_attributes_affect_rendering_is_kept(self):
+        # Group opacity composites the union once; pushing it onto the two
+        # overlapping children would darken their overlap. Such a wrapper stays.
+        body = ('<g id="wrap" opacity="0.5"><rect id="a" x="10" y="10" width="50" height="50" fill="#245937"/>'
+                '<rect id="b" x="30" y="30" width="50" height="50" fill="#245937"/></g>')
+        manifest = self.write(body)
+        result = self.export({"a": "review", "b": "review"}, manifest)
+        working = self.parse(result, "working_svg")
+        wrapper = next(item for item in working.iter() if item.get("id") == "wrap")
+        self.assertEqual(wrapper.get("opacity"), "0.5")
+        self.assertEqual(self.render(self.source, "source.png"),
+                         self.render(result["files"]["working_svg"], "working.png"))
+        naive = self.base / "naive.svg"
+        naive.write_text(f'<svg xmlns="{SVG}" viewBox="0 0 100 100">'
+                         '<rect x="10" y="10" width="50" height="50" fill="#245937" opacity="0.5"/>'
+                         '<rect x="30" y="30" width="50" height="50" fill="#245937" opacity="0.5"/></svg>',
+                         encoding="utf-8")
+        self.assertNotEqual(self.render(self.source, "source.png"), self.render(naive, "naive.png"))
+        handoff = json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))
+        self.assertEqual(handoff["selection_structure"]["lifted_scene_containers"], [])
+        for attribute in ('transform="translate(2,3)"', 'clip-path="url(#c)"', 'style="fill:red"', 'class="x"',
+                          'display="inline"'):
+            with self.subTest(attribute=attribute):
+                self.write('<defs><clipPath id="c"><rect width="90" height="90"/></clipPath></defs>'
+                           f'<g id="wrap" {attribute}><rect id="a" width="20" height="20"/>'
+                           '<rect id="b" x="30" width="20" height="20"/></g>')
+                kept = self.parse(self.export({"a": "review", "b": "review"}), "working_svg")
+                self.assertTrue(any(item.get("id") == "wrap" for item in kept.iter()))
+
+    def test_wrapper_is_kept_when_a_child_defers_to_it_with_inherit(self):
+        # After a splice the child would inherit from the root instead: black, not green.
+        for deferral in ('fill="inherit"', 'style="fill:inherit"', 'fill="unset"'):
+            with self.subTest(deferral=deferral):
+                body = (f'<g id="layer" fill="#164d34"><rect id="a" width="40" height="40" {deferral}/>'
+                        '<rect id="b" x="50" width="40" height="40"/></g>')
+                manifest = self.write(body)
+                result = self.export({"a": "review", "b": "review"}, manifest)
+                working = self.parse(result, "working_svg")
+                self.assertTrue(any(item.get("id") == "layer" for item in working.iter()))
+                self.assertEqual(self.render(self.source, "source.png"),
+                                 self.render(result["files"]["working_svg"], "working.png"))
+                if "unset" in deferral:
+                    continue  # renderers disagree on unset; keeping the wrapper is the safe side
+                naive = self.base / "naive.svg"
+                naive.write_text(f'<svg xmlns="{SVG}" viewBox="0 0 100 100"><rect width="40" height="40" {deferral}/>'
+                                 '<rect x="50" width="40" height="40" fill="#164d34"/></svg>', encoding="utf-8")
+                self.assertNotEqual(self.render(self.source, "source.png"), self.render(naive, "naive.png"))
+
+    def test_partial_and_multi_layer_groups_are_not_treated_as_scene_wrappers(self):
+        manifest = self.write('<g id="cyan" fill="#285d76"><rect id="a" width="20" height="20"/></g>'
+                              '<g id="white" fill="#ffffff"><rect id="b" x="30" width="20" height="20"/></g>')
+        result = self.export({"a": "review", "b": "review"}, manifest)
+        working = self.parse(result, "working_svg")
+        self.assertEqual([item.get("id") for item in working if item.tag == f"{{{SVG}}}g"
+                          and item.get("data-handoff-role") is None], ["cyan", "white"])
+        self.assertEqual(json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))
+                         ["selection_structure"]["every_unit_is_top_level"], False)
+
+    def test_nested_plain_wrappers_are_all_lifted(self):
+        manifest = self.write('<g id="outer"><g id="inner" data-note="x"><rect id="a" width="20" height="20"/>'
+                              '<rect id="b" x="30" width="20" height="20"/></g></g>')
+        result = self.export({"a": "review", "b": "review"}, manifest)
+        working = self.parse(result, "working_svg")
+        self.assertFalse(any(item.get("id") in {"outer", "inner"} for item in working.iter()))
+        lifted = json.loads(Path(result["files"]["handoff_json"]).read_text(encoding="utf-8"))[
+            "selection_structure"]["lifted_scene_containers"]
+        self.assertEqual([item["id"] for item in lifted], ["outer", "inner"])
+
     def test_unsupported_root_effects_and_active_metadata_are_rejected(self):
         for attr in ('transform="translate(3,4)"', 'style="opacity:0.5"', 'display="none"'):
             with self.subTest(attr=attr), self.assertRaises(ValueError):
