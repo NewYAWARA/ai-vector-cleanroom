@@ -417,8 +417,8 @@
     },
     {
       "path": "tests/benchmark_fidelity.py",
-      "sha256": "7654FE132423E3E2136DEA3D3B18995640FBFD944EF66CB6952E6AF0074602DC",
-      "size": 100295
+      "sha256": "459F15771BE2070DC0D4BD307D4DE62B51BF2F4846E71F05B6C9AC73C0CED153",
+      "size": 101791
     },
     {
       "path": "tests/fixtures/line_over_fill_darkgray.png",
@@ -542,8 +542,8 @@
     },
     {
       "path": "tests/test_benchmark_fidelity.py",
-      "sha256": "B4F9182402EDE29CC92D19C8B9EE25AB6C65C9F91BDDB3EFC72B615BF9924994",
-      "size": 66654
+      "sha256": "7715263A479FE6FC3E2A4E73A0CFCCA1B681EA59A2457F1D017A43144DDB8F21",
+      "size": 67933
     },
     {
       "path": "tests/test_candidate_policy.py",

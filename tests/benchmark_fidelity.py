@@ -1438,6 +1438,25 @@ class _Evaluation:
                 "pairs": pairs, "self": selfs, "max_mirror_dev_px": max(values) if values else None,
                 "missing_outputs": sum(item["missing_output"] for item in pairs + selfs)}
 
+    def _absorbed_by_other_paint(self, k, meta, paint_basis, flag):
+        """Ids of objects with a visibly different truth paint whose elements paint at least half of object k."""
+        if paint_basis and flag is not None and not flag:
+            return []
+        own = _hex_colour(meta.get("paint")) if isinstance(meta.get("paint"), str) else None
+        if not own:
+            return []
+        _paints, painted = self.split(k)
+        absorbed = []
+        for item in painted:
+            j = next((index for index, obj in enumerate(self.objects) if obj["id"] == item["object"]), None)
+            if j is None or item["share"] < 0.5:
+                continue
+            other = self.objects[j]["meta"].get("paint")
+            other = _hex_colour(other) if isinstance(other, str) else None
+            if other and other != own and _delta_e(own, other) >= COLOUR_JND:
+                absorbed.append(item["object"])
+        return absorbed
+
     def counterexample(self, k, symmetry):
         obj, meta = self.objects[k], self.objects[k]["meta"]
         spec = meta.get("counterexample")
@@ -1471,6 +1490,13 @@ class _Evaluation:
             result["distinguishable_by_kind"] = {kind: bool(value) for kind, value in kind_flags.items()}
         assigned = self.assigned[k]
         if not assigned:
+            absorbed = self._absorbed_by_other_paint(k, meta, paint_basis, flag) if "merged_paint" in forbidden else []
+            if absorbed:
+                # Merged into a neighbour of another truth paint: that element took this object's area
+                # with its own single paint, which is exactly the merge this counterexample forbids.
+                result.update(judged=True, matched=["merged_paint"], merged_with=absorbed, absorbed=True,
+                              forbidden_kind_used=True)
+                return result
             result.update(judged=False, matched=[], forbidden_kind_used="object_missing")
             return result
         found, judgeable = [], {}

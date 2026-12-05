@@ -587,6 +587,20 @@ class CounterexampleTests(FidelityTestCase):
         self.assertEqual(unflagged["objects"][1]["counterexample"]["forbidden_kind_used"], "ambiguous_at_this_resolution")
         no_record = self.evaluate("no-record", truth, working_svg(128, apart), objects=objects, raster={})
         self.assertIs(no_record["objects"][1]["counterexample"]["forbidden_kind_used"], True)  # JND fallback
+        # One rect over both halves: the tie gives it to object-01 and object-02 has no element, but its
+        # area carries object-01's paint, so the forbidden merge happened (not a missing output).
+        one = self.evaluate("one-rect", truth, working_svg(128, '<path d="M18 26 H110 V102 H18 Z" fill="#346f5a"/>'),
+                            objects=objects, raster=raster)
+        verdict = one["objects"][1]["counterexample"]
+        self.assertEqual(one["objects"][1]["shape_class"], "missing")
+        self.assertEqual((verdict["forbidden_kind_used"], verdict["judged"], verdict.get("absorbed")), (True, True, True))
+        self.assertEqual(verdict["merged_with"], ["object-01"])
+        total = summarize([{**one, "suite": "counterexamples"}])["all"]
+        self.assertEqual((total["counterexample_violations"], total["counterexample_missing_output"]), (1, 0))
+        unflagged_one = self.evaluate("one-rect-unflagged", truth,
+                                      working_svg(128, '<path d="M18 26 H110 V102 H18 Z" fill="#346f5a"/>'),
+                                      objects=objects, raster={**raster, "distinguishable": {"object-02": False}})
+        self.assertEqual(unflagged_one["objects"][1]["counterexample"]["forbidden_kind_used"], "object_missing")
 
         # Deliberately asymmetric pair: the right half reaches 10 units further out.
         truth = truth_svg('<path d="M40 60 L120 60 L120 200 Z" fill="#285d76"/>',
