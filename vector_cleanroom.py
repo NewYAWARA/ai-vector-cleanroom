@@ -55,6 +55,9 @@ EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 TOOL_VERSION = "v0.6.0-alpha"
 MATERIAL_FALLBACK_GAIN = 1.0
 RECONSTRUCTION_KEYS = ("strokes", "gradients", "geometry")
+# The curve-refit bounded block search evaluates at most this many blocks; one
+# final revalidation of the kept blocks may follow.
+CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES = 24
 _CANDIDATE_GAIN = {
     "foreground": 1.0,
     "color_fidelity": 1.0,
@@ -3538,7 +3541,8 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
                 import time
                 search_started = time.monotonic()
                 search = {"policy": "bounded_divide_and_keep_verified_blocks",
-                          "maximum_probes": 24, "search_budget_seconds": 45,
+                          "maximum_probes": CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES,
+                          "search_budget_seconds": 45,
                           "one_probe_and_final_revalidation_may_overrun_budget": True,
                           "attempts": [], "status": "searching",
                           "optimality_proven": False}
@@ -3549,7 +3553,8 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
                     pending = [by_gain[:middle], by_gain[middle:]]
                     kept = set()
                     last_verified = None
-                    while (pending and len(search["attempts"]) < 24
+                    while (pending and len(search["attempts"])
+                           < CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES
                            and time.monotonic() - search_started < 45):
                         block = pending.pop(0)
                         trial_kept = kept | set(block)
@@ -3570,6 +3575,15 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
                             middle = len(block) // 2
                             pending[0:0] = [block[:middle], block[middle:]]
                     search["remaining_block_count"] = len(pending)
+                    # Which loop condition ended the search, from the state
+                    # the loop left behind (report only).
+                    if not pending:
+                        search["stop_reason"] = "search_space_exhausted"
+                    elif (len(search["attempts"])
+                          >= CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES):
+                        search["stop_reason"] = "probe_cap"
+                    else:
+                        search["stop_reason"] = "wall_clock_budget"
                     if kept and last_verified is not None:
                         restore = [identifier for identifier in ranking_ids
                                    if identifier not in kept]
@@ -3597,6 +3611,10 @@ def _attempt_curve_refit_transaction(svg_path: Path, flat_png: Path,
                     else:
                         search["status"] = "no_verified_subset_within_budget"
                 except Exception as search_exc:
+                    # A failure after the loop (the final revalidation) keeps
+                    # the reason the loop stopped; "error" means the loop
+                    # itself raised.  Either way the search fails closed.
+                    search.setdefault("stop_reason", "error")
                     search.update({"status": "unavailable_fail_closed",
                                    "error": repr(search_exc)[:300]})
                 search["machine_elapsed_seconds"] = round(time.monotonic() - search_started, 3)

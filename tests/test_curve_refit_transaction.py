@@ -291,6 +291,45 @@ def _subset_proposal(candidate_bytes=SUBSET_CANDIDATE, details=None):
     return create
 
 
+def _many_refit_scene(count):
+    """A scene of ``count`` separate triangles and a candidate refitting each.
+
+    Generic grid geometry: the refit of path n moves one vertex by one unit.
+    Anchor savings grow with n, so the rollback order is the document order
+    and the block search tries the largest savings first.
+    """
+    identifiers = [f"p{index:02d}" for index in range(count)]
+
+    def shape(index, inset):
+        x, y = 12 * (index % 8), 12 * (index // 8)
+        return f"M{x} {y}L{x + 10} {y}L{x + 10} {y + 10 - inset}Z"
+
+    head = ('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" '
+            'viewBox="0 0 100 100">')
+    original = head + "".join(
+        f'<path id="{identifier}" d="{shape(index, 0)}"/>'
+        for index, identifier in enumerate(identifiers)) + "</svg>"
+    candidate = head + "".join(
+        f'<path id="{identifier}" d="{shape(index, 1)}" '
+        'data-avc-curve-refit="geometry-budgeted"/>'
+        for index, identifier in enumerate(identifiers)) + "</svg>"
+    details = [_subset_detail(identifier, 10 + index, 4, 1, shape(index, 1))
+               for index, identifier in enumerate(identifiers)]
+    return original.encode("ascii"), candidate.encode("ascii"), details
+
+
+class _SteppingClock:
+    """time.monotonic stand-in that advances by a fixed step on every read."""
+
+    def __init__(self, step):
+        self.step = float(step)
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        return 1000.0 + self.step * self.reads
+
+
 def _render_guard(*, recall=100.0, precision=100.0, f1=100.0,
                   accepted=True, colour=100.0):
     return {
@@ -902,6 +941,172 @@ class CurveRefitTransactionTests(unittest.TestCase):
             search = report['subset_fallback']['bounded_subset_search']
             self.assertEqual(search['status'], 'no_verified_subset_within_budget')
             self.assertLessEqual(len(search['attempts']), search['maximum_probes'])
+
+    def _run_scene(self, original, proposal, guard, clock=None):
+        """One transaction on ``original`` with renders and source scores patched.
+
+        ``guard`` is the render guard returned for every candidate, or a
+        function of (before, after, ...) that builds one.  ``clock`` replaces
+        time.monotonic while the transaction runs.
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            svg = Path(folder) / "live.svg"
+            svg.write_bytes(original)
+            stats = SimpleNamespace(
+                viewbox=(100.0, 100.0), gradient_info=[], geometry_notes=[])
+            render = ({"side_effect": guard} if callable(guard)
+                      else {"return_value": guard})
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch(
+                    "curve_refit_stage.propose_svg_curve_refit",
+                    side_effect=proposal))
+                stack.enter_context(patch(
+                    "vector_cleanroom.validate_svg_stage_renders", **render))
+                stack.enter_context(patch(
+                    "vector_cleanroom.self_check",
+                    return_value=_source_scores()))
+                if clock is not None:
+                    stack.enter_context(patch("time.monotonic", new=clock))
+                report = _attempt_curve_refit_transaction(
+                    svg, Path(folder) / "flat.png",
+                    Path(folder) / "source.png", stats)
+            return report, svg.read_bytes()
+
+    def _assert_mirrored_search(self, report):
+        """The proposal's copy of the subset fallback carries the same search."""
+        search = report["subset_fallback"]["bounded_subset_search"]
+        mirror = report["proposal"]["transaction_subset_fallback"]
+        self.assertEqual(mirror["bounded_subset_search"], search)
+        return search
+
+    def test_exhausted_block_search_records_search_space_exhausted(self):
+        failed = _render_guard()
+        failed["alpha_topology"] = {"accepted": False}
+
+        def poisoned_largest(_before, after, *_args, **_kwargs):
+            root = ET.fromstring(Path(after).read_bytes())
+            largest = next(node for node in root.iter()
+                           if node.get("id") == "large")
+            result = _render_guard()
+            result["alpha_topology"] = {
+                "accepted": largest.get("d") == "M0 0L40 0L40 40Z"}
+            return result
+
+        for name, guard, status, attempts in (
+                ("every block rejected", failed,
+                 "no_verified_subset_within_budget", 4),
+                ("independent safe blocks kept", poisoned_largest,
+                 "verified_subset_selected", 2)):
+            with self.subTest(name):
+                report, _ = self._run_scene(
+                    SUBSET_ORIGINAL, _subset_proposal(), guard)
+                search = self._assert_mirrored_search(report)
+                self.assertEqual(search["status"], status)
+                self.assertEqual(len(search["attempts"]), attempts)
+                self.assertEqual(search["remaining_block_count"], 0)
+                self.assertEqual(search["stop_reason"],
+                                 "search_space_exhausted")
+
+    def test_stop_reason_at_the_probe_cap_boundary(self):
+        """The 24th probe can end the search space or leave blocks behind.
+
+        Every probe fails, so N refits split down to single paths in
+        2N - 2 probes.  13 refits run out of blocks on exactly the 24th
+        probe (search_space_exhausted); 14 refits still hold blocks after
+        it (probe_cap).  The reason follows the blocks left, not the count.
+        """
+        failed = _render_guard()
+        failed["alpha_topology"] = {"accepted": False}
+        for count, remaining, reason in ((13, 0, "search_space_exhausted"),
+                                         (14, 2, "probe_cap")):
+            with self.subTest(refits=count):
+                original, candidate, details = _many_refit_scene(count)
+                report, final = self._run_scene(
+                    original, _subset_proposal(candidate, details), failed)
+                self.assertEqual(final, original)
+                search = self._assert_mirrored_search(report)
+                self.assertEqual(len(search["attempts"]), 24)
+                self.assertEqual(search["remaining_block_count"], remaining)
+                self.assertEqual(search["stop_reason"], reason)
+
+    def test_a_failed_block_search_says_error_only_when_its_loop_raised(self):
+        """stop_reason "error" means the loop raised; a later failure keeps the loop's reason.
+
+        Candidates that refit "large" fail.  Only the block search builds
+        the one candidate that restores "large" alone (prefix probes restore
+        the cheapest paths first), and the guard raises on its n-th
+        evaluation.  The first is the search's second probe: the loop never
+        finishes, so stop_reason is error and no block count is written.
+        The second is the final revalidation of the kept blocks, after the
+        loop ran out of blocks: that reason stays.  Either way the search
+        fails closed and the stage keeps the original bytes.
+        """
+        def raising_on_large_restored(raise_on):
+            evaluations = []
+
+            def guard(_before, after, *_args, **_kwargs):
+                root = ET.fromstring(Path(after).read_bytes())
+                largest = next(node for node in root.iter()
+                               if node.get("id") == "large")
+                result = _render_guard()
+                restored = largest.get("d") == "M0 0L40 0L40 40Z"
+                result["alpha_topology"] = {"accepted": restored}
+                if restored:
+                    evaluations.append(after)
+                    if len(evaluations) == raise_on:
+                        raise RuntimeError("renderer failed")
+                return result
+            return guard
+
+        for name, raise_on, attempts, reason in (
+                ("a probe raised", 1, 1, "error"),
+                ("the final revalidation raised", 2, 2,
+                 "search_space_exhausted")):
+            with self.subTest(name):
+                report, final = self._run_scene(
+                    SUBSET_ORIGINAL, _subset_proposal(),
+                    raising_on_large_restored(raise_on))
+                self.assertEqual(report["status"], "rolled_back")
+                self.assertEqual(final, SUBSET_ORIGINAL)
+                search = self._assert_mirrored_search(report)
+                self.assertEqual(search["status"], "unavailable_fail_closed")
+                self.assertIn("renderer failed", search["error"])
+                self.assertEqual(len(search["attempts"]), attempts)
+                self.assertEqual(search["stop_reason"], reason)
+                if reason == "error":
+                    self.assertNotIn("remaining_block_count", search)
+                else:
+                    self.assertEqual(search["remaining_block_count"], 0)
+
+    def test_probe_cap_stop_is_recorded_as_probe_cap(self):
+        """32 refits whose every probe fails leave blocks after 24 probes."""
+        original, candidate, details = _many_refit_scene(32)
+        failed = _render_guard()
+        failed["alpha_topology"] = {"accepted": False}
+        report, final = self._run_scene(
+            original, _subset_proposal(candidate, details), failed)
+        self.assertEqual(report["status"], "rolled_back")
+        self.assertEqual(final, original)
+        search = self._assert_mirrored_search(report)
+        self.assertEqual(search["maximum_probes"], 24)
+        self.assertEqual(len(search["attempts"]), 24)
+        self.assertGreater(search["remaining_block_count"], 0)
+        self.assertEqual(search["stop_reason"], "probe_cap")
+
+    def test_wall_clock_stop_is_recorded_as_wall_clock_budget(self):
+        """The same 32-refit scene with a clock that jumps 100 s per read."""
+        original, candidate, details = _many_refit_scene(32)
+        failed = _render_guard()
+        failed["alpha_topology"] = {"accepted": False}
+        clock = _SteppingClock(100.0)
+        report, final = self._run_scene(
+            original, _subset_proposal(candidate, details), failed, clock)
+        self.assertGreater(clock.reads, 0)
+        self.assertEqual(final, original)
+        search = self._assert_mirrored_search(report)
+        self.assertEqual(search["attempts"], [])
+        self.assertEqual(search["remaining_block_count"], 2)
+        self.assertEqual(search["stop_reason"], "wall_clock_budget")
 
     def test_boundary_only_probe_commits_safer_lower_anchor_candidate(self):
         """A lone boundary culprit may replace, never weaken, a safe prefix."""
