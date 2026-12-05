@@ -77,15 +77,25 @@ class InteriorCorePaintTests(unittest.TestCase):
         # from MID as from MID2, so the pixels give no decisive evidence.
         mid, mid2 = (115, 124, 131), (100, 108, 115)
         palette = [CORE, RAMP, LIGHT, mid, mid2]
-        den = np.full((40, 40, 3), 255.0, dtype=np.float32)
-        labels = np.full((40, 40), -1, dtype=np.int32)
+        den = np.full((40, 60, 3), 255.0, dtype=np.float32)
+        labels = np.full((40, 60), -1, dtype=np.int32)
         yy, xx = np.mgrid[4:36, 4:36]
         dark = (yy + xx) % 2 == 0
         den[4:36, 4:36] = np.where(dark[..., None], CORE, LIGHT)
         labels[4:36, 4:36] = np.where(dark, 0, 2)
+        # MID is a design colour here (it has a solid area of its own), so the
+        # pixel evidence, not the ramp rule, is what keeps the dither.
+        den[4:20, 40:56] = mid
+        labels[4:20, 40:56] = 3
         result, audit = _run([(_box(4, 4, 36, 36), _hex(mid2))], den, labels, palette)
         self.assertEqual(result, {})
         self.assertEqual(audit["kept_indecisive"], 1)
+        # Without that solid area MID only lies between CORE and LIGHT: a ramp
+        # paint, which is never chosen either.
+        labels[4:20, 40:56] = -1
+        result, audit = _run([(_box(4, 4, 36, 36), _hex(mid2))], den, labels, palette)
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_ramp_target"], 1)
 
     def test_protected_paints_are_never_left_or_chosen(self):
         den, labels = _bar_scene()
@@ -140,6 +150,104 @@ class InteriorCorePaintTests(unittest.TestCase):
         result, _ = _run(paths, den, labels, palette)
         self.assertEqual(result.get(0), 0)
         self.assertNotIn(1, result)
+
+
+def _mix(a, b, t):
+    return tuple(int(round(x + t * (y - x))) for x, y in zip(a, b))
+
+
+class RampTargetTests(unittest.TestCase):
+    """The chosen paint must be a design colour, never a blur or antialias ramp.
+
+    On blurred or upscaled rasters the band between two flat paints is traced
+    as several ramp paints.  A band path's own interior can sit nearest
+    another ramp paint; repainting it there adds a paint to the object and
+    splits its selection without bringing it any closer to a design colour.
+    """
+
+    PURPLE, WHITE, RED = (106, 77, 147), (231, 224, 227), (209, 74, 91)
+
+    def _two_blocks(self, left, right, width=60, height=40):
+        den = np.full((height, width, 3), 255.0, dtype=np.float32)
+        labels = np.full((height, width), -1, dtype=np.int32)
+        den[:, :20], labels[:, :20] = left, 0
+        den[:, 40:], labels[:, 40:] = right, 1
+        return den, labels
+
+    def test_a_ramp_band_is_not_repainted_to_another_ramp_paint(self):
+        light, dark = _mix(self.PURPLE, self.WHITE, 0.62), _mix(self.PURPLE, self.WHITE, 0.35)
+        palette = [self.PURPLE, self.WHITE, dark, light]
+        den, labels = self._two_blocks(self.PURPLE, self.WHITE)
+        # Two-pixel ramp bands; the band path's interior pixels are the lighter ramp.
+        for x0, index in ((20, 2), (22, 3), (24, 2), (26, 3)):
+            labels[:, x0:x0 + 2] = index
+        den[:, 20:28] = light
+        paths = [(_box(20, 4, 28, 36), _hex(dark))]
+        result, audit = _run(paths, den, labels, palette)
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_ramp_target"], 1)
+        self.assertEqual(audit["ramp_paints"], 2)
+        # The same scene where the lighter paint is a design colour with a solid
+        # area of its own: then the interior evidence decides as before.
+        labels[:, 28:40], den[:, 28:40] = 3, light
+        result, _ = _run(paths, den, labels, palette)
+        self.assertEqual(result, {0: 3})
+
+    def test_a_flat_paint_is_not_repainted_to_a_ramp_paint(self):
+        pink = _mix(self.RED, self.WHITE, 0.37)
+        palette = [self.RED, self.WHITE, pink]
+        den, labels = self._two_blocks(self.RED, self.WHITE)
+        labels[:, 20:22] = 2
+        labels[:, 22:40] = 1
+        den[:, 20:22] = pink
+        den[:, 22:40] = self.WHITE
+        # A white-traced sliver whose interior pixels sit on the red-white ramp.
+        den[4:36, 24:30] = pink
+        result, audit = _run([(_box(24, 4, 30, 36), _hex(self.WHITE))], den, labels, palette)
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_ramp_target"], 1)
+
+    def test_a_design_colour_between_two_others_is_a_target_where_it_has_solid_area(self):
+        # MAGENTA is the exact midpoint of two other design colours, as in
+        # palettes built by interpolation.  A thin MAGENTA bar traced as its
+        # lighter rim blend takes MAGENTA when MAGENTA is also a solid fill
+        # somewhere; when the bar is MAGENTA's only appearance the paint cannot
+        # be told from a ramp, so the traced paint stays.
+        red, violet = (247, 37, 133), (114, 9, 183)
+        magenta = _mix(red, violet, 0.5)
+        rim = _mix(magenta, (255, 255, 255), 0.35)
+        palette = [red, violet, magenta, rim]
+        den = np.full((40, 60, 3), 255.0, dtype=np.float32)
+        labels = np.full((40, 60), -1, dtype=np.int32)
+        den[4:36, 40:46], labels[4:36, 40:46] = red, 0
+        den[4:36, 50:56], labels[4:36, 50:56] = violet, 1
+        den[5:35, 10:12], labels[5:35, 10:12] = magenta, 2
+        for x in (9, 12):
+            den[5:35, x], labels[5:35, x] = _mix(magenta, (255, 255, 255), 0.5), 3
+        paths = [(_box(9, 5, 13, 35), _hex(rim))]
+        result, audit = _run(paths, den, labels, palette)
+        self.assertEqual(result, {})
+        self.assertEqual(audit["kept_ramp_target"], 1)
+        den[4:36, 20:30], labels[4:36, 20:30] = magenta, 2
+        result, _ = _run(paths, den, labels, palette)
+        self.assertEqual(result, {0: 2})
+
+    def test_ramp_paints_are_bands_on_a_segment_between_two_paints(self):
+        light = _mix(self.PURPLE, self.WHITE, 0.5)
+        off_line = (light[0] + 30, light[1] - 30, light[2])
+        den, labels = self._two_blocks(self.PURPLE, self.WHITE)
+        labels[:, 20:22] = 2
+        labels[:, 22:24] = 3
+        self.assertEqual(clean_base._ramp_paints(
+            [self.PURPLE, self.WHITE, light, off_line], [1.0] * 4, labels), {2})
+        # A solid area makes the same colour a design colour.
+        labels[:, 24:40] = 2
+        self.assertEqual(clean_base._ramp_paints(
+            [self.PURPLE, self.WHITE, light, off_line], [1.0] * 4, labels), set())
+        # Only paints of the same opacity span a ramp.
+        labels[:, 24:40] = -1
+        self.assertEqual(clean_base._ramp_paints(
+            [self.PURPLE, self.WHITE, light, off_line], [0.5, 0.5, 1.0, 1.0], labels), set())
 
 
 class RepaintedInkAccountingTests(unittest.TestCase):

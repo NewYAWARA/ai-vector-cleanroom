@@ -2269,6 +2269,55 @@ def _iter_svg_paths(raw):
         yield dm.group(1), fm.group(1), tx, ty
 
 
+def _ramp_paints(pal_rgb, pal_opacity, lab_trace, *, t_range=(0.1, 0.9), abs_tol=6.0,
+                 rel_tol=0.06, max_interior_share=0.10):
+    """Return the palette indices that only occur as antialias or blur ramps.
+
+    A ramp paint lies on the straight sRGB segment between two other paints
+    of the same opacity (``t_range`` along it, at most
+    ``max(abs_tol, rel_tol * |AB|)`` off it) and almost none of its pixels in
+    the label map sit in a 3x3 neighbourhood of their own label: it only shows
+    up as a band between other paints.  A design colour that merely lies
+    between two others (interpolated palettes, tints) keeps solid areas
+    somewhere and is not a ramp.  Only the palette and the label map decide.
+    """
+    pal = np.asarray(pal_rgb, dtype=np.float64).reshape(-1, 3)
+    count = len(pal)
+    opacity = [float(value) for value in pal_opacity]
+    opacity += [1.0] * max(0, count - len(opacity))
+    labels = np.asarray(lab_trace)
+    if count < 3 or labels.ndim != 2:
+        return set()
+    height, width = labels.shape
+    padded = np.pad(labels, 1, constant_values=-2)
+    same = np.ones(labels.shape, dtype=bool)
+    for dy in range(3):
+        for dx in range(3):
+            same &= padded[dy:dy + height, dx:dx + width] == labels
+    valid = (labels >= 0) & (labels < count)
+    totals = np.bincount(labels[valid].astype(np.int64), minlength=count)
+    inner = np.bincount(labels[valid & same].astype(np.int64), minlength=count)
+    ramps = set()
+    for index in range(count):
+        if inner[index] > max_interior_share * totals[index]:
+            continue
+        ends = np.asarray([other for other in range(count) if other != index
+                           and abs(opacity[other] - opacity[index]) <= 1e-6], dtype=np.int64)
+        if len(ends) < 2:
+            continue
+        start = pal[ends][:, None, :]
+        span = pal[ends][None, :, :] - start
+        length2 = (span ** 2).sum(-1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            t = ((pal[index] - start) * span).sum(-1) / length2
+        off = np.sqrt(((pal[index] - (start + t[..., None] * span)) ** 2).sum(-1))
+        on_segment = ((length2 > 0) & (t >= t_range[0]) & (t <= t_range[1])
+                      & (off <= np.maximum(abs_tol, rel_tol * np.sqrt(length2))))
+        if on_segment.any():
+            ramps.add(index)
+    return ramps
+
+
 def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, height, *,
                           protected=(), evidence_ratio=0.6, min_interior_px=4,
                           max_protected_share=0.10):
@@ -2289,7 +2338,10 @@ def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, he
     averaged paint the tracer reported stays.  Geometry, stacking and opacity
     never change: protected indices (gradient placeholders and light-overlay
     paints) are never left or chosen, and only a paint with the same opacity
-    can be chosen.
+    can be chosen.  The chosen paint must be a core paint: when the interior
+    is nearest a ramp paint (``_ramp_paints``), the interior is itself part
+    of a blur or antialias band, so no design colour is decisive and the
+    traced paint stays.
     """
     import resvg_py
 
@@ -2297,7 +2349,8 @@ def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, he
     audit = {"policy": "own_interior_pixelwise_snap",
              "evidence_ratio": evidence_ratio, "min_interior_px": min_interior_px,
              "paths": len(paths), "repainted_paths": 0, "kept_small_interior": 0,
-             "kept_protected": 0, "kept_indecisive": 0, "records": []}
+             "kept_protected": 0, "kept_ramp_target": 0, "kept_indecisive": 0,
+             "ramp_paints": 0, "records": []}
     if not paths or len(paths) >= 0xFFFFFF:
         return {}, audit
     width, height = int(width), int(height)
@@ -2340,6 +2393,8 @@ def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, he
     pal = np.asarray(pal_rgb, dtype=np.float64).reshape(-1, 3)
     opacity = [float(value) for value in pal_opacity]
     opacity += [1.0] * max(0, len(pal) - len(opacity))
+    ramps = _ramp_paints(pal, opacity, labels)
+    audit["ramp_paints"] = len(ramps)
     candidates = {}
     for ordinal, (_d, fill, _tx, _ty) in enumerate(paths, start=1):
         rgb = np.asarray([int(fill[i:i + 2], 16) for i in (1, 3, 5)], dtype=np.float64)
@@ -2356,7 +2411,9 @@ def _interior_core_paints(paths, den, lab_trace, pal_rgb, pal_opacity, width, he
         allowed = [index for index in range(len(pal)) if index not in protected
                    and abs(opacity[index] - opacity[snap]) <= 1e-6]
         target = min(allowed, key=lambda index: (distance[index], index))
-        if target != snap:
+        if target != snap and target in ramps:
+            audit["kept_ramp_target"] += 1
+        elif target != snap:
             candidates[ordinal] = (fill, snap, target, mean)
     result = {}
     if not candidates:
