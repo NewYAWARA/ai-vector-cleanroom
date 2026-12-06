@@ -2,6 +2,22 @@
 
 此檔記錄適合公開的產品變更；私有正式素材、客戶／品牌名稱、本機路徑與內部發行證據不列入公開紀錄。
 
+## v0.7.0-alpha（2026-12-06）
+
+- 預設幾何等級改為新的 `regular`。原圖像素證實、也通過逐項檢查的單色矩形、等圓角的圓角矩形與膠囊形，輸出成原生 `<rect>`，保留物件名稱、顏色與上下順序。只在原圖完全不透明、白或近白底、背景設定不是 `keep` 時進行；其他輪廓照先前的畫法保留，接近矩形但證據不足的只在接手頁加提示。命令列 `--geometry conservative` 或工作台重跑時選 `conservative`，可得到和 `v0.6.0-alpha` 預設相同的輸出。舊結果若沒有記錄等級，仍視為 `conservative`。
+- 匯出的 `working.svg`、`accepted.svg`、`draft.svg` 拿掉只負責包住整張圖的外層群組，在 Illustrator 點一下不再選到整張圖。有透明度、變形、裁切、遮罩或濾鏡的群組保留；轉檔結果、物件清單與已保存判斷不變。
+- 每條描出的路徑依自己內部看得到的像素選顏色，細的深色物件不再被邊緣淺色拉偏。邊緣過渡色、漸層色帶與改了反而更不準的情形保留原色。
+- 曲線重整拿掉 45 秒時限，只看固定的試探次數，同一張圖不論電腦忙不忙都輸出相同檔案；報告記錄這一步停下的原因。
+- 自動整理整張圖後保留設計師的全部標記；整理進行中改過的標記帶到新版本成為未儲存草稿。
+- 部分最近距離計算加速，輸出逐位元不變。
+- 新增開發用的設計師動作量尺（`tests/run_designer_benchmark.py`）與合成測試案例，依文件記載的選取行為與檔案寫法，估算點選次數、能否直接修改與是否需要重畫。這是機器估計，不是 Illustrator 實測。
+- 預設專用環境改為 `v0.7.0-alpha`，工作資料仍在 `AIVC\designer4`，不自動重跑舊結果。來源包為 `AI-Vector-Cleanroom-v0.7.0-alpha.zip`，發行收據為 `SOURCE_RELEASE_RECEIPT_v0.7.0-alpha.json`。
+- 仍無 Illustrator 實機匯入與完稿驗收，也沒有設計師對照計時。
+
+The default geometry level is now the new `regular` level: source-confirmed flat rectangles, equal-radius rounded rectangles and stadiums that pass the per-change checks become native `<rect>` elements with the same name, fill and stacking position. It applies only to fully opaque originals on white or near-white backgrounds when the background setting is not `keep`; other outlines keep the previous drawing, and near misses only get a note on the handoff page. `--geometry conservative`, or choosing `conservative` when rerunning in the workbench, gives the `v0.6.0-alpha` default output, and older results without a recorded level are treated as `conservative`. Handoff exports drop wrapper-only groups around the whole artwork, so one click in Illustrator no longer selects everything. Each traced path takes its color from its own visible interior, so thin dark objects are no longer pulled toward their light antialiased edge. Curve refitting stops only at a fixed probe count, so the same image gives the same file regardless of machine load. Whole-image cleanup keeps all designer marks. Some nearest-distance calculations are faster with byte-identical output. A development-only designer-action ruler estimates clicks, direct edits and redraws from documented selection behavior and file structure; it is a machine estimate, not an Illustrator measurement. The default environment is `v0.7.0-alpha`; work data stays in `AIVC\designer4` and old results are not rerun. Illustrator import, finishing and designer timing have still not been validated.
+
+完整改版說明／Full release notes [繁體中文](release/RELEASE_NOTES.md) · [English](release/RELEASE_NOTES.en.md)。
+
 ## v0.6.0-alpha — 2026-10-06
 
 - 公開版本接回既有 `v0.5.0-alpha → v0.6.0-alpha` 系列。誤用內部編號的 `v3-designer-preview.4` Release 與 tag 已撤下，不再提供該下載版本；下方保留內部開發紀錄。

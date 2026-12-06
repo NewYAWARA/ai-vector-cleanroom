@@ -4,11 +4,11 @@
 
 **Keep the usable vector work and leave difficult areas for the designer to finish.**
 
-`v0.6.0-alpha` is a Windows source-only pre-release built around an Illustrator handoff workflow. It converts PNG, JPG, WebP and BMP into SVG, supports whole-image cleanup, and exports editable drafts directly. When areas need redrawing, you can mark objects as Accept, Review or Manual. The goal is to reduce the work needed after conversion, rather than forcing every pixel into more path fragments.
+`v0.7.0-alpha` is a Windows source-only pre-release built around an Illustrator handoff workflow. It converts PNG, JPG, WebP and BMP into SVG, supports whole-image cleanup, and exports editable drafts directly. When areas need redrawing, you can mark objects as Accept, Review or Manual. The goal is to reduce the work needed after conversion, rather than forcing every pixel into more path fragments.
 
 **There is no measured designer time-saving percentage, and Illustrator import and finishing have not been validated in the actual application.** Local program tests, browser previews, node reductions, and geometry/rendering checks cannot replace real editing, timing and final artwork checks by a designer.
 
-This release follows `v0.5.0-alpha` in the public series and provides full English documentation. It packages the completed internal designer-handoff build as `v0.6.0-alpha`; the release-name and documentation corrections do not change that build's conversion algorithms.
+This release (`v0.7.0-alpha`) makes `regular` the default geometry level. Flat rectangles, rounded rectangles and stadiums that the original pixels confirm, and that pass the per-change checks, are written as native `<rect>` elements with editable width, height and corner radius; see `--geometry` in the command-line section for the conditions and for getting the previous output. Handoff exports also drop the outer group that wrapped the whole artwork, so one click in Illustrator no longer selects everything; thin dark objects take their color from their own interior; and whole-image cleanup keeps your marks. See the [release notes](../release/RELEASE_NOTES.en.md) for details. None of this has been confirmed in Illustrator yet.
 
 The handoff view locates problems by comparing each unit's actually visible contribution against the original image. It can flag differences in color, thickness or opacity, lost tonal variation, and extra paint on near-white or transparent source areas. It no longer flags an entire group just because its bounding box intersects a problem area. Occlusion, grouping and translucent compositing are considered together; generic reminders are not repeated when there is no specific finding. Hints do not change the artwork or accept objects for you.
 
@@ -117,11 +117,11 @@ This release provides MIT-licensed source code. It does not bundle a Python runt
 
 | Item | Default location |
 |---|---|
-| Dedicated Python environment | `%LOCALAPPDATA%\AI-Vector-Cleanroom\venvs\v0.6.0-alpha` |
+| Dedicated Python environment | `%LOCALAPPDATA%\AI-Vector-Cleanroom\venvs\v0.7.0-alpha` |
 | Working data | `%LOCALAPPDATA%\AIVC\designer4` |
 | Inputs/results | `input` / `output` under the working-data folder |
 
-The dedicated `v0.6.0-alpha` environment does not overwrite an older environment. Updating the source or rerunning setup does not clear working data.
+The dedicated `v0.7.0-alpha` environment does not overwrite an older environment. Old results are not rerun automatically; a rerun of an old result keeps the geometry level it recorded, so choose `regular` in the rerun menu to use the new default. Updating the source or rerunning setup does not clear working data.
 
 When updating from `v0.5.0-alpha`, data in the old source folder is not migrated automatically. Keep old results and exported packages where they are, and import the original images into this release if you want new conversions. The `designer4` folder name is a storage identifier retained from development, not a public version number. Existing data at the configured root is not cleared or automatically reconverted. Close any previous workbench before starting this one.
 

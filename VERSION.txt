@@ -1,14 +1,24 @@
-AI Vector Cleanroom — v0.6.0-alpha
-Version: v0.6.0-alpha
-Build date: 2026-10-06
+AI Vector Cleanroom v0.7.0-alpha
+Version: v0.7.0-alpha
+Build date: 2026-12-06
 Distribution: source-only (MIT; external CPython 3.12 x64 environment)
-Default venv: %LOCALAPPDATA%\AI-Vector-Cleanroom\venvs\v0.6.0-alpha
+Default venv: %LOCALAPPDATA%\AI-Vector-Cleanroom\venvs\v0.7.0-alpha
 Default data root: %LOCALAPPDATA%\AIVC\designer4
 
 定位：把可用向量交給 Illustrator 接手；難修區域保留參考與人工處理清單。
 
-本版重點：
-- Preview 4：依實際可見像素定位原圖顏色／覆蓋與明暗差異，移除重複通用提醒與外框式責任歸屬。
+本版重點（相較 v0.6.0-alpha）
+- 預設幾何等級改為 regular。原圖證實的單色矩形、圓角矩形與膠囊形輸出成原生 <rect>，可直接改寬高與圓角半徑。
+- 只在原圖完全不透明、白或近白底、背景設定不是 keep 時進行；其他輪廓照先前畫法保留。
+- 要得到 v0.6.0-alpha 的輸出，命令列加 --geometry conservative，或工作台重跑時選 conservative。
+- 匯出的接手檔拿掉包住整張圖的外層群組，在 Illustrator 點一下不再選到整張圖。
+- 細的深色物件依自己內部的顏色上色，「選取相同填色」能選到同一物件的所有片段。
+- 曲線重整不再受電腦忙碌影響，同一張圖轉兩次得到相同檔案。
+- 自動整理整張圖後保留設計師的全部標記。
+- 部分距離計算加速，輸出逐位元不變。
+
+延續先前版本的功能
+- 依實際可見像素定位原圖顏色／覆蓋與明暗差異，不重複通用提醒，也不做外框式責任歸屬。
 - 原圖比對失敗、超出上限或缺少原圖時明示未完成，沒有提示不冒充人工驗收。
 - 初次轉檔依原生原圖重建可靠輪廓，驗證不再把描圖器的中間結果當唯一答案。
 - 原圖白縫、筆畫連接與多餘淺色分別檢查；短曲線反覆轉彎列人工檢查提醒。
@@ -16,8 +26,6 @@ Default data root: %LOCALAPPDATA%\AIVC\designer4
 - 整張自動整理：逐物件驗證，包含真漸層與原圖對照；另存版本。
 - 原圖證據充足的單一橢圓可重建成四錨點原生幾何，明示為重建提案。
 - working.svg 保留完整候選，免逐一標記即可在 Illustrator 繼續編輯。
-- 修正主體被小圓孔取代、漸層身份斷鏈，以及描圖器漏小點／小白孔。
-- 透明底檢查新增裂縫，封閉曲線關係檢查保護小孔，筆畫搜尋適應解析度。
 - 圖片／SVG 比對、分組選取與多選，採用／待確認／交人工三態判斷。
 - 全部物件初始為待確認；系統建議不等於人工採用或完稿驗收。
 - 保存判斷與版本衝突保護；重跑與局部簡化另建版本。
@@ -28,9 +36,9 @@ Default data root: %LOCALAPPDATA%\AIVC\designer4
 
 驗證狀態：本機程式、結構與渲染檢查，不代表 Illustrator 匯入／完稿驗收。
 尚未取得設計師實際對照計時，沒有免修改率或省工比例承諾。
-公開版號承接 v0.5.0-alpha；轉檔與接手功能與先前發布的 Preview 4 相同。
-新版使用獨立 venv，資料目錄沿用開發期 designer4 名稱；不自動搬移 v0.5/Beta.6 資料。
-This release corrects public numbering and restores complete English documentation;
-conversion and handoff behavior are unchanged from Designer Preview 4.
+版本承接 v0.6.0-alpha。新版使用獨立 venv，資料目錄沿用 designer4；不自動重跑舊結果。
+This release makes the regular geometry level the default: source-confirmed flat rectangles,
+rounded rectangles and stadiums become native <rect> elements. Choose conservative for the
+v0.6.0-alpha output. Exports no longer wrap the whole artwork in one selectable group.
 Full English documentation: README.en.md and docs/USER_GUIDE.en.md.
 詳細用法與邊界請讀 README.md、使用說明.txt；歷史技術變更保留於 CHANGELOG.md。

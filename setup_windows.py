@@ -28,8 +28,8 @@ else:  # Keep source-audit/unit-test imports usable off Windows.
 from environment_preflight import PreflightError, parse_locked_requirements
 
 
-TOOL_VERSION = "v0.6.0-alpha"
-DEFAULT_VENV_KEY = "v0.6.0-alpha"
+TOOL_VERSION = "v0.7.0-alpha"
+DEFAULT_VENV_KEY = "v0.7.0-alpha"
 VENV_MARKER_NAME = ".aivc-venv.json"
 VENV_MARKER_SCHEMA = "ai-vector-cleanroom-external-venv/1"
 SUPPORTED_PYTHON = (3, 12)

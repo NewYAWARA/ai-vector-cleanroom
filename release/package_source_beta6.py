@@ -23,10 +23,10 @@ import zipfile
 
 SCHEMA = "ai-vector-cleanroom-source-release/1"
 RECEIPT_SCHEMA = "ai-vector-cleanroom-source-release-receipt/1"
-VERSION = "v0.6.0-alpha"
-PACKAGE_NAME = "AI-Vector-Cleanroom-v0.6.0-alpha"
+VERSION = "v0.7.0-alpha"
+PACKAGE_NAME = "AI-Vector-Cleanroom-v0.7.0-alpha"
 MANIFEST_NAME = "SOURCE_MANIFEST.json"
-RECEIPT_NAME = "SOURCE_RELEASE_RECEIPT_v0.6.0-alpha.json"
+RECEIPT_NAME = "SOURCE_RELEASE_RECEIPT_v0.7.0-alpha.json"
 FIXED_ZIP_TIME = (2026, 10, 6, 0, 0, 0)
 
 MAX_FILE_BYTES = 8 * 1024 * 1024

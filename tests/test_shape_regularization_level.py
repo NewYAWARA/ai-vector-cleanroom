@@ -39,6 +39,9 @@ WORKBENCH_GEOMETRY_LEVELS = ("regular", "conservative", "normal", "off")
 
 # T0.11: delivered SVG sha256 of ``rounded_rect_96`` measured with the parent
 # commit d700d73 (work tree wtc), recorded with the environment below.
+# The SVG metadata names the tool version, so the comparison puts the version
+# that was current at recording time back in place before hashing.
+RECORDED_PARENT_TOOL_VERSION = "v0.6.0-alpha"
 RECORDED_PARENT_SVG_SHA256 = {
     "off": "081fc3f7b327370c35600e3daf8b8487bf11b7b7bfa98e588ebb7887eb3e267e",
     "conservative": "529eca5b1640d4718c2e30ae4649cd403832b7ee836694038e95a30ac84d8128",
@@ -573,10 +576,15 @@ class ExistingLevelsAndRegularIdentityTests(unittest.TestCase):
                 "environment differs from the T0.11 recording "
                 f"(recorded {RECORDED_ENVIRONMENT}, current {environment}); "
                 "parent SVG digests are only comparable in the same runtime")
+        current = f'"{vector_cleanroom.TOOL_VERSION}"'.encode("utf-8")
+        recorded = f'"{RECORDED_PARENT_TOOL_VERSION}"'.encode("utf-8")
         for level, expected in RECORDED_PARENT_SVG_SHA256.items():
             with self.subTest(level=level):
-                self.assertEqual(hashlib.sha256(self._svg(level)).hexdigest(),
-                                 expected)
+                svg = self._svg(level)
+                # Exactly the two version fields of the metadata payload.
+                self.assertEqual(svg.count(current), 2)
+                svg = svg.replace(current, recorded)
+                self.assertEqual(hashlib.sha256(svg).hexdigest(), expected)
 
 
 class DefaultLevelConversionTests(unittest.TestCase):

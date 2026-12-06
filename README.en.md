@@ -4,7 +4,7 @@
 
 Turn PNG, JPG, WebP and BMP images into **SVG drafts that designers can take over and edit**. Keep the usable parts and retain a reference for the difficult areas, so the designer can decide what to adjust or redraw.
 
-**Current version: `v0.6.0-alpha`, a Windows source-only pre-release.** The goal is to reduce the time designers spend cleaning up the result. Designer editing times have not yet been measured in a controlled comparison, and Adobe Illustrator import and finishing have not been validated in the actual application. This is not a guarantee of one-click finished artwork, and no percentage of time saved is promised.
+**Current version: `v0.7.0-alpha`, a Windows source-only pre-release.** The goal is to reduce the time designers spend cleaning up the result. Designer editing times have not yet been measured in a controlled comparison, and Adobe Illustrator import and finishing have not been validated in the actual application. This is not a guarantee of one-click finished artwork, and no percentage of time saved is promised.
 
 Created and maintained by **Shinichi Chang (張進逸)**. MIT licensed.
 
@@ -22,9 +22,25 @@ You can run Clean up the whole image (`自動整理整張圖`) before exporting,
 
 The workbench listens only on local `127.0.0.1`, normally on port 8765. Use the URL printed in the launch window. Conversion needs no API key and does not upload images to an external service.
 
-## What changed since the previous public version
+## What changed in this release
 
-Compared with `v0.5.0-alpha`, this update focuses on what happens **after conversion, when a designer starts editing**. Existing stroke, regular-shape, gradient, grouping and recoloring features are retained. They were not all introduced in this update, and not every image can be reconstructed into those structures.
+Compared with `v0.6.0-alpha`, this release aims to remove some of the redrawing and reselecting a designer does after opening `working.svg`. The table reflects program checks and synthetic test images. **It has not been confirmed in Illustrator, and no designer timing has been done.**
+
+| Improvement | Designer action it may save |
+|---|---|
+| Source-confirmed flat rectangles, rounded rectangles and stadiums become native `<rect>` elements by default | Redrawing a shape with the Rectangle or Rounded Rectangle tool before changing its corner radius or resizing it without distortion. Whether Illustrator lets you edit the corners of the imported shape directly has not been confirmed |
+| Handoff exports drop the outer group that wrapped the whole artwork | One click with the Selection tool in Illustrator no longer selects everything |
+| Thin dark objects (rings, letters, outlines) take their color from their own interior | Select Same Fill picks up all pieces of one object, so one recolor replaces several |
+| Curve refitting no longer depends on machine load | The same image gives the same file twice, so there is no need to convert again and compare |
+| Whole-image cleanup keeps the designer's marks | Finding and marking objects as Manual again after cleanup |
+
+Rectangle conversion runs only when the original is fully opaque, the background is white or near white, and the background setting is not `keep`. Outlines without enough evidence keep the previous drawing; near misses only get a note on the handoff page. On the 118 public synthetic test images, 20 traced shapes became native `<rect>` elements, 3 corner-radius tasks moved from "needs redrawing" to "direct edit", and no measured task became harder (machine metrics). To get the previous output, choose `conservative` when rerunning in the workbench, or pass `--geometry conservative` on the command line.
+
+A set of shapes may be only partly converted; for example, some rays in a set may become `<rect>` while others stay as paths. See the [release notes](release/RELEASE_NOTES.en.md) for other limits.
+
+## What v0.6.0-alpha changed compared with v0.5
+
+Compared with `v0.5.0-alpha`, `v0.6.0-alpha` focused on what happens **after conversion, when a designer starts editing**; these features remain in this release. Existing stroke, regular-shape, gradient, grouping and recoloring features are retained. They were not all introduced in this update, and not every image can be reconstructed into those structures.
 
 | Improvement | How it helps with handoff |
 |---|---|
@@ -36,8 +52,6 @@ Compared with `v0.5.0-alpha`, this update focuses on what happens **after conver
 | Saving, reruns and version-conflict protection | Reduces the risk of overwriting reviewed work or applying stale decisions to a newer result |
 
 Hints are leads to investigate, **not a list of mandatory fixes**. No hint does not mean human approval. Missing source images, comparison failures and computational limits are reported explicitly. This update does not claim that every image or every region is better than in the old version.
-
-`v0.6.0-alpha` follows `v0.5.0-alpha` in the public release series and provides full Chinese and English documentation. It packages the completed internal designer-handoff build; correcting the release name and documentation does not change that build's conversion algorithms.
 
 See the [release notes](release/RELEASE_NOTES.en.md) for this release and [CHANGELOG.md](CHANGELOG.md) for the history.
 
@@ -65,11 +79,11 @@ Fewer nodes, a closer visual match and passing program checks do not necessarily
 
 ## Updating from an older version
 
-Extract this version into a new folder and run its setup. Do not overwrite an old environment that is still in use. This release creates a dedicated `v0.6.0-alpha` Python environment.
+Extract this version into a new folder and run its setup. Do not overwrite an old environment that is still in use. This release creates a dedicated `v0.7.0-alpha` Python environment. The default geometry level is now `regular`. Old results are not rerun automatically; a rerun of an old result keeps the level it recorded, so choose `regular` in the rerun menu to use the new default.
 
 | Item | Default location |
 |---|---|
-| Dedicated Python environment | `%LOCALAPPDATA%\AI-Vector-Cleanroom\venvs\v0.6.0-alpha` |
+| Dedicated Python environment | `%LOCALAPPDATA%\AI-Vector-Cleanroom\venvs\v0.7.0-alpha` |
 | Images and conversion results | `input` and `output` under `%LOCALAPPDATA%\AIVC\designer4` |
 
 When updating from `v0.5.0-alpha`, old data is not migrated automatically. Drag the original images into the new workbench if you want to convert them again. Old results and exported packages remain in their original locations. The `designer4` folder name is a storage identifier retained from development, not a public version number. Close any old workbench before starting this one; do not run two writers against the same data folder.
