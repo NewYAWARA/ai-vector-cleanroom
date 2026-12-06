@@ -6,7 +6,8 @@ import unittest
 from types import SimpleNamespace
 
 from vector_cleanroom import (_rolled_back_stage_report,
-                              _select_viable_candidate, _candidate_structure_concerns)
+                              _select_viable_candidate, _candidate_structure_concerns,
+                              build_arg_parser)
 
 
 REQUESTED = {
@@ -291,6 +292,52 @@ class CandidatePolicyRegression(unittest.TestCase):
         simple[5]["structure"] = {**structure, "nodes": 20}
         selected, _ = _select_viable_candidate([original, simple], REQUESTED)
         self.assertEqual(selected[5]["name"], "original")
+
+    def test_default_regular_request_selects_exactly_as_conservative(self):
+        """regular, the default request, keeps conservative's selection."""
+        default = build_arg_parser().parse_args([]).geometry
+        self.assertEqual(default, "regular")
+        gate = self._gate_scores(97, 95, 92, 95, 99)
+        structure = {"paths": 15, "nodes": 200, "native_primitives": 1,
+                     "strokes": 2, "gradients": 1}
+        # (name, quality, rank, option overrides, scores, structure)
+        scenarios = {
+            "visual_tie": [("requested", 96.889, 92.022, {}, {}, None),
+                           ("strokes-off", 97.047, 92.239,
+                            {"strokes": "off"}, {}, None)],
+            "material_gain": [("requested", 88.0, 84.0, {}, {}, None),
+                              ("strokes-off", 90.2, 86.0,
+                               {"strokes": "off"}, {}, None)],
+            "failed_requested_build": [
+                ("one-feature", 94.1, 90.0,
+                 {"strokes": "off", "geometry": "off"}, {}, None),
+                ("two-features", 93.4, 89.0, {"strokes": "off"}, {}, None)],
+            "geometry_off_economy": [
+                ("busy", 97, 99, {}, gate, structure),
+                ("simple", 97, 90, {"geometry": "off"}, gate,
+                 {**structure, "nodes": 80, "paths": 10})],
+        }
+
+        def select(level, candidates):
+            requested = dict(REQUESTED, geometry=level)
+            items = []
+            for name, quality, rank, overrides, scores, shape in candidates:
+                info = {"name": name}
+                if shape is not None:
+                    info["structure"] = shape
+                items.append((rank, quality, dict(requested, **overrides),
+                              None, scores, info))
+            selected, policy = _select_viable_candidate(items, requested)
+            return selected[5]["name"], selected[2]["geometry"], policy
+
+        for label, candidates in scenarios.items():
+            with self.subTest(scenario=label):
+                name, geometry, policy = select(default, candidates)
+                old_name, old_geometry, old_policy = select("conservative",
+                                                            candidates)
+                self.assertEqual(name, old_name)
+                self.assertEqual(geometry == "off", old_geometry == "off")
+                self.assertEqual(policy, old_policy)
 
     def test_global_rollback_reports_only_committed_structure(self):
         compound = _rolled_back_stage_report("compound_paths", {

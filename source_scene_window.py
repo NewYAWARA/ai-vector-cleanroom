@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Windowed and final source-scene checks for the opt-in shape regularization.
+"""Windowed and final source-scene checks for the shape regularization stage.
 
 Stage-only helpers for ``shape_regularization_stage``.  ``source_scene_guard``
 is not modified: every accept/reject decision below is its unchanged

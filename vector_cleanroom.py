@@ -58,9 +58,11 @@ RECONSTRUCTION_KEYS = ("strokes", "gradients", "geometry")
 # The curve-refit bounded block search evaluates at most this many blocks; one
 # final revalidation of the kept blocks may follow.
 CURVE_REFIT_BLOCK_SEARCH_MAX_PROBES = 24
-# ``regular`` is opt-in: it traces, builds candidates and selects exactly as
-# ``conservative`` and only then runs the source-evidence
+# ``regular`` is the default level: it traces, builds candidates and selects
+# exactly as ``conservative`` and only then runs the source-evidence
 # shape_regularization stage.  clean_base never sees ``regular``.
+# ``conservative`` (the default before ``regular``), ``normal`` and ``off``
+# never enter that stage.
 GEOMETRY_LEVELS = ("conservative", "normal", "off", "regular")
 _TRACE_GEOMETRY = {"regular": "conservative"}
 SHAPE_REGULARIZATION_SCHEMA = "ai-vector-cleanroom.shape-regularization/v1"
@@ -2666,7 +2668,7 @@ def _attempt_shape_regularization_transaction(svg_path: Path, source_png: Path,
                                               reference_png: Path,
                                               flat_png: Path, metric_ref: Path,
                                               stats, *, scored_svg=None):
-    """Bind the opt-in ``regular`` stage to this run and its guards.
+    """Bind the ``regular`` level's stage to this run and its guards.
 
     Only ``--geometry regular`` reaches this function.  It computes the
     user-unit to native-pixel mapping and the renderer-guard resolution,
@@ -4838,8 +4840,8 @@ These are conservative structural improvements. They do not recover the
 original font/layer file and do not prove an 80% time saving; timed designer
 editing remains the final acceptance test.
 """
-    # Only ``--geometry regular`` records this stage; other levels keep the
-    # README byte-identical.
+    # Only ``--geometry regular`` (the default level) records this stage;
+    # the conservative, normal and off levels keep the README byte-identical.
     shape_block = ""
     shape = stages.get("shape_regularization")
     if isinstance(shape, dict):
@@ -4861,8 +4863,8 @@ editing remains the final acceptance test.
         if len(hints) > 20:
             hint_lines += f"    ... and {len(hints) - 20} more (see the report).\n"
         shape_block = f"""
-Shape regularization (opt-in: --geometry regular)
--------------------------------------------------
+Shape regularization (--geometry regular, the default level)
+------------------------------------------------------------
   - Status: {status}
   - Regularized from source evidence: {_count('committed')}
   - Kept as drawn (systematic deviation): {_count('kept_drawn')}
@@ -4872,6 +4874,7 @@ Shape regularization (opt-in: --geometry regular)
 {hint_lines}
 A traced outline is replaced only where the original pixels cannot tell it
 apart from the regular shape; everything else stays as drawn.
+--geometry conservative skips this stage and gives the previous default output.
 """
     optional_files = ""
     if paint_manifest_name:
@@ -5580,10 +5583,11 @@ def process_one(img_path: Path, out_base: str, args, output_dir: Path,
     elif source_repair_report.get("status") == "error":
         warnings.append("source reconstruction unavailable; previous validated SVG preserved")
 
-    # Opt-in shape regularization (``--geometry regular`` only).  It sees the
-    # final paints of source reconstruction, and it precedes curve refit,
-    # whose evidence binds the final path digests.  Existing levels never
-    # enter this block, so their report and metadata carry no such stage.
+    # Shape regularization (``--geometry regular`` only, the default level).
+    # It sees the final paints of source reconstruction, and it precedes curve
+    # refit, whose evidence binds the final path digests.  The conservative,
+    # normal and off levels never enter this block, so their report and
+    # metadata carry no such stage.
     if requested_options["geometry"] == "regular":
         _emit("shape_regularization", "正在依原圖證據規整幾何")
         # The final source guard scored exactly the file that source
@@ -6222,12 +6226,14 @@ def build_arg_parser():
                     help="rebuild banded color ramps as linear gradient "
                          "fills (default: on)")
     ap.add_argument("--geometry", choices=list(GEOMETRY_LEVELS),
-                    default="conservative",
-                    help="geometry regularization level (default: conservative; "
-                         "normal additionally straightens ring/band edges into "
-                         "mathematical arcs; regular is opt-in: it traces as "
-                         "conservative, then regularizes shapes only where the "
-                         "original pixels support it)")
+                    default="regular",
+                    help="geometry regularization level (default: regular). "
+                         "regular: conservative, plus native rectangles, "
+                         "rounded rectangles and stadiums where the source "
+                         "pixels confirm them; everything else stays as "
+                         "conservative draws it. conservative: the previous "
+                         "default. normal: conservative, plus ring and band "
+                         "edges as mathematical arcs. off: no regularization")
     ap.add_argument(
         "--curve-error-percent", type=float, default=0.25,
         help="maximum normalised curve-fitting p95 error as a percentage of "

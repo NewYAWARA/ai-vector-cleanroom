@@ -21,6 +21,10 @@ if str(ROOT) not in sys.path:
 import workbench  # noqa: E402
 
 
+class _StopWorker(BaseException):
+    """Ends ``workbench._worker``'s endless loop after one queued item."""
+
+
 def _write_result(output: Path, name: str, report: dict, *, recolor: bool = False,
                   images: bool = False) -> Path:
     directory = output / f"result_{name}"
@@ -466,6 +470,73 @@ class WorkbenchBeta5Tests(unittest.TestCase):
             self.assertTrue(process.terminated)
             self.assertEqual(jobs[0]["elapsed_seconds"], 31.0)
 
+    def test_job_manifest_carries_exactly_the_jobs_overrides(self):
+        """The worker applies only these overrides to the CLI defaults, so a
+        job without overrides converts at the default level."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            image = root / "icon.png"
+            Image.new("RGB", (2, 2), "white").save(image)
+            for index, overrides in enumerate(({}, {"geometry": "conservative"})):
+                with self.subTest(overrides=overrides):
+                    staging = root / f"job{index}"
+                    staging.mkdir()
+                    with mock.patch.object(workbench.subprocess, "Popen",
+                                           side_effect=RuntimeError("not started")):
+                        with self.assertRaises(RuntimeError):
+                            workbench._execute_job_subprocess(
+                                1, image, "icon", overrides, staging, 30.0)
+                    manifest = json.loads(
+                        (staging / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(manifest["overrides"], overrides)
+
+    def test_queue_worker_hands_run_one_the_queued_overrides(self):
+        """The queue worker passes a queued job's overrides on unchanged, so an
+        upload queued without overrides still reaches the default level."""
+        for overrides in ({}, {"geometry": "conservative"}):
+            with self.subTest(overrides=overrides):
+                local_queue = queue.Queue()
+                local_queue.put((5, Path("icon.png"), overrides, None))
+                seen = []
+
+                def run_one(img_path, job_overrides, requested_base=None, *,
+                            job_id=None):
+                    seen.append((img_path, job_overrides, requested_base, job_id))
+                    raise _StopWorker
+
+                with mock.patch.object(workbench, "_queue", local_queue), \
+                        mock.patch.object(workbench, "_run_one",
+                                          side_effect=run_one):
+                    with self.assertRaises(_StopWorker):
+                        workbench._worker()
+                self.assertEqual(seen, [(Path("icon.png"), overrides, None, 5)])
+
+    def test_run_one_hands_the_job_subprocess_exactly_the_jobs_overrides(self):
+        for overrides in ({}, {"geometry": "conservative"}):
+            with self.subTest(overrides=overrides), \
+                    tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                image = root / "icon.png"
+                Image.new("RGB", (2, 2), "white").save(image)
+                seen = []
+
+                def execute(_job_id, _image, _out_base, job_overrides,
+                            _staging_root, _timeout):
+                    seen.append(job_overrides)
+                    raise workbench._JobTimedOut("stopped by the test")
+
+                jobs = [{"id": 7, "name": image.name, "status": "queued",
+                         "detail": "", "t": "00:00:00"}]
+                runtime = {7: {"cancel_requested": False, "process": None,
+                               "started_monotonic": None}}
+                with mock.patch.multiple(workbench, JOB_ROOT=root / ".jobs",
+                                         _jobs=jobs, _job_runtime=runtime), \
+                        mock.patch.object(workbench, "_execute_job_subprocess",
+                                          side_effect=execute):
+                    workbench._run_one(image, overrides, requested_base="icon",
+                                       job_id=7)
+                self.assertEqual(seen, [overrides])
+
     def test_tampered_completion_receipt_cannot_be_committed(self):
         report = _base_report("receipt")
         report["output_base"] = "receipt"
@@ -547,6 +618,11 @@ class WorkbenchBeta5Tests(unittest.TestCase):
                         connection.close()
 
                     self.assertEqual(local_queue.qsize(), 2)
+                    # A new upload asks for no option and no base name, so the
+                    # job worker converts it at the CLI defaults (regular).
+                    self.assertEqual(
+                        [item[2:] for item in list(local_queue.queue)],
+                        [({}, None), ({}, None)])
                     self.assertEqual([j["status"] for j in workbench._jobs],
                                      ["queued", "queued"])
                     self.assertEqual([j["name"] for j in workbench._jobs],

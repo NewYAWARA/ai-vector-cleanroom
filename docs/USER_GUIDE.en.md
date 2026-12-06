@@ -80,6 +80,8 @@ The tolerance is a fitting parameter, **not a percentage of artwork that will ne
 
 Initial conversion also handles supported regular shapes. For isolated thin straight lines, the original is used to estimate position, thickness and color, retaining strokes with adjustable width when supported by the checks. For a single opaque gradient circle or rounded rectangle on white, reconstruction to a four-anchor circle or eight-anchor rounded rectangle requires a gradient model that explains the original, passing hole and contour checks, and improved actual rendering error. Merging edge fragments also requires source checks at each location with no regression. Multiple separate shapes, occlusion, compound holes, near-white gradients or insufficient evidence are not forced into this model. If one gradient replacement needs numerous extra fragments, that replacement is withdrawn while other usable work is retained.
 
+The default `regular` geometry level also handles flat-filled rectangles, rounded rectangles and stadiums. A traced outline becomes a native `<rect>` only where the original pixels confirm the shape; the element keeps its layer, fill and stacking position, and its notes on the handoff page say it was regularized from source evidence. Outlines without that evidence stay as `conservative` draws them; where one is close to a rectangle or rounded rectangle, the handoff page notes that it may be that shape and was not changed. Even with that evidence, a replacement that fails the region-error or whole-document render checks is not applied; the outline stays as `conservative` draws it, gets no note on the handoff page, and is only counted under Rejected by guards in `OUTPUT_README.txt`. This step runs only when the source is fully opaque on a uniform white or near-white background and the background setting is `auto` or `transparent`; a source with any transparency, another background color, or `--background keep` skips it entirely (no `<rect>`, no notes), and `OUTPUT_README.txt` records `not_applicable` with the reason. For the previous output without this replacement, set geometry to `conservative` in the workbench and choose **Rerun as a new version (`另開版本重跑`)**, or add `--geometry conservative` on the command line.
+
 Gradient reconstruction also has a contour-preserving option. If rebuilding the outline is unreliable but the original supports a gradient, a small number of existing paths can share one SVG gradient. The fill is replaced only when actual rendered alpha coverage is identical and source-error checks pass for the full scene, each path and its edges. This is neither object merging nor node reduction; recovering a gradient does not label a complex contour easy to edit.
 
 Conversion can occasionally leave small false holes in colored areas. A corresponding hole contour is removed only when both the original and processed reference support filling it, and checks pass for the actual full-scene rendering and each repaired area. Other exterior contours and holes remain unchanged. Hole repair and subsequent curve cleanup are validated separately, and their node reductions are reported separately. Genuine white space, ambiguous evidence or another object's details are not absorbed merely because they resemble noise.
@@ -159,15 +161,17 @@ CLI `--input` and `--output` override the default locations. To open those resul
 | `--max-size` | `2048`; longest-side limit before tracing; `0` disables downscaling. A positive value must be at least 16 pixels |
 | `--strokes` | `on` attempts to reconstruct uniform-width strokes with editable thickness; `off` disables it |
 | `--gradients` | `on` attempts to reconstruct gradient fills; `off` disables it |
-| `--geometry` | `conservative` regularization by default; `normal` also allows ring/band edges to become mathematical arcs; `off` disables it |
+| `--geometry` | `regular` by default: `conservative` regularization, after which a traced outline becomes a native rectangle, rounded rectangle or stadium (`<rect>`) only where the original pixels confirm that shape; every other outline stays as `conservative` draws it. `conservative` is the previous default and gives the previous output; `normal` also allows ring/band edges to become mathematical arcs; `off` disables regularization |
 | `--curve-error-percent` | `0.25`; normalized curve-fitting p95 error budget, with a permitted setting range of 0.05–2.0. See Whole-image automatic cleanup above for its meaning and limits |
 | `--debug` | Off by default; show full tracebacks for failed files |
 
 The deprecated `--no-geometry` option remains an alias for `--geometry off`. These switches enable candidate searches; they do not guarantee that strokes, regular shapes or gradients will be reconstructed. For example:
 
 ```bat
-clean.bat --input D:\vector-jobs\input --output D:\vector-jobs\output --background keep --colors 8 --geometry conservative
+clean.bat --input D:\vector-jobs\input --output D:\vector-jobs\output --colors 8 --geometry regular
 ```
+
+`--geometry regular` in this example is the default and can be omitted. `--geometry conservative` skips the source-confirmed `<rect>` replacement and gives the previous default output.
 
 The batch exit code is 0 only if all inputs succeed. Failed inputs or no successful output return 1; data-directory or writer-lock errors return 2.
 

@@ -142,18 +142,18 @@
     },
     {
       "path": "designer_quality.py",
-      "sha256": "549C3C21F59A56C0597E47E4B39CDE4FB02554C66CDD9BC393264C43F4101FD6",
-      "size": 159690
+      "sha256": "8B9E828D771CB0EB4281ABB567D19F740EC8071625A835CD3D635BA6B1543688",
+      "size": 159704
     },
     {
       "path": "docs/USER_GUIDE.en.md",
-      "sha256": "3351BBDB40493CE28CBD8FACA5B1FBB860AFC5632ACF997D2E101E2249995052",
-      "size": 27023
+      "sha256": "FB0BDFC716762B204594C277C467063695ACDC1461F434AD07AC75EFC9005D3D",
+      "size": 28829
     },
     {
       "path": "docs/USER_GUIDE.md",
-      "sha256": "EFB1ED2F6F1F796E240279A0DE61B7BD7FA335682574C6A74C8FD719C90204D0",
-      "size": 20901
+      "sha256": "902C6277569326A1FC48CC6E7EB7607F9DBAEAE6EC8C3AD2A261853F3B4F05E9",
+      "size": 22476
     },
     {
       "path": "editability_audit.py",
@@ -337,8 +337,8 @@
     },
     {
       "path": "shape_regularization_stage.py",
-      "sha256": "E9DFFB775E18B393B78B6F132680A3E79E2611349BC2FF59D29CB961E2C352B5",
-      "size": 180389
+      "sha256": "71598E43BC8B9E9C14B4433BB32DA1725F00EB3210F6D83F8069497AA8E5A9E5",
+      "size": 180416
     },
     {
       "path": "source_boundary_evidence.py",
@@ -392,8 +392,8 @@
     },
     {
       "path": "source_scene_window.py",
-      "sha256": "5E83437478BF7E5A54EDE23CB05636C2C721AB0E07464D333C6A9488E47748E4",
-      "size": 31412
+      "sha256": "EF5FFFFA46F26EB3F3B616FC04E3669DE6AFA4065C8860932BAF5644583229C0",
+      "size": 31411
     },
     {
       "path": "source_topology_audit.py",
@@ -557,8 +557,8 @@
     },
     {
       "path": "tests/test_candidate_policy.py",
-      "sha256": "5290154E12A0B3D05C556B9B425611C4A5C12C6E9DBD1E01A1C75A96A457C1F9",
-      "size": 15205
+      "sha256": "BF01C4C91D1BEA6A71E9B84475FD39E61ACC3BA48482B8BF63A2444BCC131C4E",
+      "size": 17699
     },
     {
       "path": "tests/test_clean_base_gradient_cache.py",
@@ -742,8 +742,8 @@
     },
     {
       "path": "tests/test_job_worker.py",
-      "sha256": "C527BB698D03E2E0F915211CEE9D9F843BDD4BE4CEC1909CE0E780C94225FA17",
-      "size": 4903
+      "sha256": "C9FC12A23634B1F142959080D64DA91431388058E16F81628C2D967668AE5EB0",
+      "size": 8127
     },
     {
       "path": "tests/test_local_refine.py",
@@ -802,8 +802,8 @@
     },
     {
       "path": "tests/test_shape_regularization_level.py",
-      "sha256": "EAA29B84BF01AD8A60F7FCA729F83553D838B36A22E8F0449B0FA0DF644DCD87",
-      "size": 31154
+      "sha256": "D0B26363796B2EA02B434A59A6172E66A97267646064EC1312131E2D0BD51396",
+      "size": 37339
     },
     {
       "path": "tests/test_shape_regularization_rect.py",
@@ -922,8 +922,8 @@
     },
     {
       "path": "tests/test_workbench_beta4.py",
-      "sha256": "9EC0448606A715DF77174927699C6CDF0AD3AC70051E90E4D701F9A9C9E60DB1",
-      "size": 26480
+      "sha256": "AA1DD721FDE758EC91A19E48DCE70789DFBC71BCB8D0F6BAE7B60B100B877414",
+      "size": 30602
     },
     {
       "path": "tests/test_workbench_handoff_links.py",
@@ -942,8 +942,8 @@
     },
     {
       "path": "vector_cleanroom.py",
-      "sha256": "2D595BE2F52C0DAD833F71C51DD2949C028DC1E1D77E9ECCBB6114A0C470B92F",
-      "size": 317364
+      "sha256": "64D053D7846A86E8578E732BE6ACE9E5E90F21EBCA71FBDA43BF9FC9847A3DCC",
+      "size": 317823
     },
     {
       "path": "workbench.bat",
@@ -952,8 +952,8 @@
     },
     {
       "path": "workbench.py",
-      "sha256": "BC124D7E6F973F936711EA3DB679B555A7CF1E9C9406AFD3366EB46DFC008979",
-      "size": 89229
+      "sha256": "EB8CE33EEA2B6B3B84FE7B1A4C005B7AA0A1A024DD6616400BFBEC4B8A81A4F0",
+      "size": 89319
     },
     {
       "path": "使用說明.txt",

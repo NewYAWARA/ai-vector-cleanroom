@@ -105,5 +105,72 @@ class JobWorkerAtomicProgressTests(unittest.TestCase):
             self.assertEqual(list(Path(folder).glob("*.tmp")), [])
 
 
+class JobWorkerGeometryLevelTests(unittest.TestCase):
+    """The worker starts from the CLI defaults and applies only overrides.
+
+    These tests cover the worker half: a manifest without overrides converts
+    at the default level, regular, and a geometry override converts at that
+    level.  That a new workbench upload enqueues no overrides and that the job
+    manifest carries exactly the job's overrides is pinned in
+    test_workbench_beta4.
+    """
+
+    def _run_manifest(self, overrides):
+        """Run ``run_manifest`` with a recording ``process_one``; return its args."""
+        import vector_cleanroom
+        seen = []
+
+        def process_one(img_path, out_base, args, output_dir, progress=None,
+                        control=None):
+            seen.append(args)
+            result = Path(output_dir) / f"result_{out_base}"
+            result.mkdir(parents=True)
+            (result / "report.json").write_text(json.dumps({
+                "input": Path(img_path).name, "output_base": out_base,
+                "acceptance_status": "accepted"}), encoding="utf-8")
+            archive = Path(output_dir) / f"result_{out_base}.zip"
+            archive.write_bytes(b"zip")
+            return archive
+
+        with tempfile.TemporaryDirectory() as folder:
+            staging = Path(folder).resolve()
+            image = staging / "icon.png"
+            image.write_bytes(b"png")
+            manifest_path = staging / "manifest.json"
+            manifest_path.write_text(json.dumps({
+                "schema": job_worker.SCHEMA, "token": "a" * 32, "job_id": 3,
+                "staging_root": str(staging), "input_path": str(image),
+                "input_sha256": job_worker._sha256(image), "out_base": "icon",
+                "overrides": overrides, "candidate_cap": 16,
+                "budget_seconds": 600.0,
+            }), encoding="utf-8")
+            with mock.patch.object(vector_cleanroom, "process_one", process_one), \
+                    mock.patch.object(job_worker, "_build_runtime_fingerprint",
+                                      return_value={"runtime": "observed"}), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                self.assertEqual(job_worker.run_manifest(manifest_path), 0)
+            receipt = json.loads(
+                (staging / "receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["status"], "complete")
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    def test_manifest_without_overrides_converts_at_regular(self):
+        import vector_cleanroom
+        args = self._run_manifest({})
+        self.assertEqual(args.geometry, "regular")
+        defaults = vector_cleanroom.build_arg_parser().parse_args([])
+        for key in sorted(job_worker.ALLOWED_OVERRIDES):
+            with self.subTest(option=key):
+                self.assertEqual(getattr(args, key), getattr(defaults, key))
+
+    def test_rerun_override_converts_at_the_requested_level(self):
+        import vector_cleanroom
+        for level in vector_cleanroom.GEOMETRY_LEVELS:
+            with self.subTest(level=level):
+                self.assertEqual(
+                    self._run_manifest({"geometry": level}).geometry, level)
+
+
 if __name__ == "__main__":
     unittest.main()

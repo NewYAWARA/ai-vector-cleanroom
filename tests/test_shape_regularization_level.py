@@ -1,6 +1,7 @@
-"""The opt-in ``--geometry regular`` level: wiring, identity and workbench.
+"""The ``--geometry regular`` level, the default: wiring, identity and workbench.
 
-Existing geometry levels never reach the shape_regularization stage and keep
+A conversion that asks for no level runs at ``regular``.  The conservative,
+normal and off levels never reach the shape_regularization stage and keep
 their SVG bytes; ``regular`` traces, builds candidates and selects exactly as
 ``conservative``.  Fixtures are synthetic and generated here.
 """
@@ -32,7 +33,9 @@ FIXTURE_SUPERSAMPLE = 4
 METADATA_ELEMENT = re.compile(
     rb'<metadata\b[^>]*\bid="ai-vector-cleanroom-metadata"[^>]*>.*?</metadata>',
     re.DOTALL)
-GEOMETRY_400_MESSAGE = "此結果使用的幾何等級尚未在工作台開放，請改選其他等級重跑，或改用命令列。"
+GEOMETRY_400_MESSAGE = "此結果記錄的幾何等級不是本版提供的等級，請改選其他等級重跑。"
+# The workbench rerun dropdown, in display order: the default level first.
+WORKBENCH_GEOMETRY_LEVELS = ("regular", "conservative", "normal", "off")
 
 # T0.11: delivered SVG sha256 of ``rounded_rect_96`` measured with the parent
 # commit d700d73 (work tree wtc), recorded with the environment below.
@@ -119,11 +122,13 @@ def current_environment():
 def convert(source, output, level, *, progress=None):
     """Convert one fixture in-process with the CLI defaults and ``level``.
 
-    The compute backend keeps process-wide call counters that the report
-    copies, so each conversion starts from a fresh state, as a CLI run does.
+    ``level=None`` passes no ``--geometry`` argument, like a conversion that
+    does not ask for a level; any other value is passed explicitly.  The
+    compute backend keeps process-wide call counters that the report copies,
+    so each conversion starts from a fresh state, as a CLI run does.
     """
     parser = vector_cleanroom.build_arg_parser()
-    args = parser.parse_args(["--geometry", level])
+    args = parser.parse_args([] if level is None else ["--geometry", level])
     vector_cleanroom.validate_args(parser, args)
     output.mkdir(parents=True, exist_ok=True)
     compute_backend._reset_for_tests()
@@ -178,19 +183,46 @@ def leaf_differences(left, right, path="$"):
 
 
 class GeometryLevelOptionTests(unittest.TestCase):
-    def test_t0_1_parser_default_choices_and_regular(self):
+    def test_t0_1_parser_default_is_regular_and_every_level_parses(self):
         parser = vector_cleanroom.build_arg_parser()
-        self.assertEqual(parser.parse_args([]).geometry, "conservative")
-        self.assertEqual(
-            parser.parse_args(["--geometry", "regular"]).geometry, "regular")
+        self.assertEqual(parser.parse_args([]).geometry, "regular")
+        for level in vector_cleanroom.GEOMETRY_LEVELS:
+            with self.subTest(level=level):
+                self.assertEqual(
+                    parser.parse_args(["--geometry", level]).geometry, level)
         action = next(item for item in parser._actions
                       if item.dest == "geometry")
         self.assertEqual(list(action.choices), list(vector_cleanroom.GEOMETRY_LEVELS))
-        self.assertEqual(action.default, "conservative")
-        self.assertIn("regular", action.help)
+        self.assertEqual(action.default, "regular")
+        # The help states the default and what every level does.
+        self.assertIn("default: regular", action.help)
+        for level in vector_cleanroom.GEOMETRY_LEVELS:
+            self.assertIn(f"{level}:", action.help)
+        self.assertIn("--geometry", parser.format_help())
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 parser.parse_args(["--geometry", "experimental"])
+
+    def test_cli_runs_regular_by_default_and_no_geometry_still_gives_off(self):
+        """``main`` hands the batch the level the command line resolves to."""
+        levels = []
+
+        def run_batch(args):
+            levels.append(args.geometry)
+            return 0
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "input").mkdir()
+            paths = ["--input", str(root / "input"),
+                     "--output", str(root / "output")]
+            with mock.patch.object(vector_cleanroom, "_run_batch", run_batch):
+                for argv in ([], ["--no-geometry"],
+                             ["--geometry", "conservative"],
+                             ["--geometry", "regular", "--no-geometry"]):
+                    with self.subTest(argv=argv):
+                        self.assertEqual(vector_cleanroom.main(argv + paths), 0)
+        self.assertEqual(levels, ["regular", "off", "conservative", "off"])
 
     def test_t0_2_validate_args_rejects_unknown_level_from_job_override(self):
         parser = vector_cleanroom.build_arg_parser()
@@ -410,7 +442,12 @@ class RegularConversionScoreReuseTests(unittest.TestCase):
 
 
 class ExistingLevelsAndRegularIdentityTests(unittest.TestCase):
-    """T0.4, T0.5 and T0.11 on one synthetic 96x96 fixture."""
+    """T0.4, T0.5 and T0.11 on one synthetic 96x96 fixture.
+
+    Every level here is passed explicitly (``--geometry LEVEL``), so T0.4 also
+    shows that asking for conservative, the previous default, never enters
+    the stage now that a conversion without a level runs at regular.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -474,6 +511,15 @@ class ExistingLevelsAndRegularIdentityTests(unittest.TestCase):
                 self.assertNotIn("shape_regularization", [
                     event.get("stage") for event in self.progress[level]])
 
+    def test_explicit_conservative_records_conservative_without_the_stage(self):
+        """``--geometry conservative`` still gives the previous default."""
+        report = self._report("conservative")
+        self.assertEqual(report["options_requested"]["geometry"], "conservative")
+        self.assertEqual(report["options_effective"]["geometry"], "conservative")
+        self.assertEqual(report["geometry_level"], "conservative")
+        self.assertNotIn("shape_regularization",
+                         report["editability_enhancements"]["stages"])
+
     def test_t0_5_regular_equals_conservative_apart_from_metadata(self):
         self.assertEqual(strip_metadata(self._svg("regular")),
                          strip_metadata(self._svg("conservative")))
@@ -533,8 +579,59 @@ class ExistingLevelsAndRegularIdentityTests(unittest.TestCase):
                                  expected)
 
 
-class WorkbenchInterimGeometryLevelTests(unittest.TestCase):
-    """T0.15: an unlisted level is shown honestly and never silently rerun."""
+class DefaultLevelConversionTests(unittest.TestCase):
+    """A conversion that asks for no level is exactly a regular conversion."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        root = Path(cls.temp.name)
+        (root / "input").mkdir()
+        source = rounded_rect_touching_rect_png(root / "input" / "rounded_rect_96.png")
+        cls.events = []
+        cls.default = convert(source, root / "default", None,
+                              progress=cls.events.append)[1]
+        cls.regular = convert(source, root / "regular", "regular")[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    @staticmethod
+    def _report(folder):
+        return json.loads((folder / "report.json").read_text(encoding="utf-8"))
+
+    def test_default_conversion_runs_the_regular_level_and_its_stage(self):
+        report = self._report(self.default)
+        self.assertEqual(report["options_requested"]["geometry"], "regular")
+        self.assertEqual(report["geometry_level"], "regular")
+        stage = report["editability_enhancements"]["stages"]["shape_regularization"]
+        self.assertEqual(stage["level"], "regular")
+        self.assertIn("shape_regularization",
+                      [event.get("stage") for event in self.events])
+        readme = (self.default / "OUTPUT_README.txt").read_text(encoding="utf-8")
+        self.assertIn("Shape regularization (--geometry regular, the default level)",
+                      readme)
+        self.assertNotIn("opt-in", readme)
+
+    def test_default_output_is_byte_identical_to_explicit_regular(self):
+        svg = sorted(self.default.glob("*_vector.svg"))
+        self.assertEqual(len(svg), 1)
+        self.assertEqual(svg[0].read_bytes(),
+                         (self.regular / svg[0].name).read_bytes())
+        self.assertEqual(normalise_report(self._report(self.default)),
+                         normalise_report(self._report(self.regular)))
+        self.assertEqual((self.default / "OUTPUT_README.txt").read_bytes(),
+                         (self.regular / "OUTPUT_README.txt").read_bytes())
+
+
+class WorkbenchGeometryLevelTests(unittest.TestCase):
+    """T0.15 after the default switch.
+
+    The rerun dropdown offers every level, regular first; a result without a
+    recorded level shows conservative, the level it was made with; an unknown
+    level is shown honestly and never silently rerun.
+    """
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -542,17 +639,21 @@ class WorkbenchInterimGeometryLevelTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def _records(self, geometry):
-        output = self.root / f"output_{geometry}"
+        """List one result; ``geometry=None`` records no level, as older
+        reports do."""
+        output = self.root / f"output_{geometry or 'unrecorded'}"
         folder = output / "result_icon"
         folder.mkdir(parents=True)
-        options = {"background": "auto", "geometry": geometry,
-                   "strokes": "on", "gradients": "on", "colors": 0,
-                   "curve_error_percent": 0.25}
-        (folder / "report.json").write_text(json.dumps({
-            "input": "icon.png", "acceptance_status": "accepted",
-            "options_requested": options, "options_effective": options,
-            "geometry_level": geometry,
-        }), encoding="utf-8")
+        options = {"background": "auto", "strokes": "on", "gradients": "on",
+                   "colors": 0, "curve_error_percent": 0.25}
+        report = {"input": "icon.png", "acceptance_status": "accepted"}
+        if geometry is None:
+            report["options"] = options
+        else:
+            options["geometry"] = geometry
+            report.update(options_requested=options, options_effective=options,
+                          geometry_level=geometry)
+        (folder / "report.json").write_text(json.dumps(report), encoding="utf-8")
         (folder / "icon_vector.svg").write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>',
             encoding="utf-8")
@@ -583,24 +684,49 @@ class WorkbenchInterimGeometryLevelTests(unittest.TestCase):
         self.assertIsNotNone(match)
         return match.group(1)
 
-    def test_t0_15_unlisted_level_renders_selected_disabled_option(self):
+    @staticmethod
+    def _listed_options(selected):
+        return "".join(
+            f'<option value="{value}"'
+            + (" selected" if value == selected else "")
+            + f">{value}</option>"
+            for value in WORKBENCH_GEOMETRY_LEVELS)
+
+    def test_t0_15_regular_result_marks_regular_selected_and_lists_it_first(self):
         options = self._geometry_select("regular")
         self.assertEqual(
             options,
+            '<option value="regular" selected>regular</option>'
             '<option value="conservative">conservative</option>'
             '<option value="normal">normal</option>'
-            '<option value="off">off</option>'
-            '<option value="regular" selected disabled>regular</option>')
+            '<option value="off">off</option>')
+        self.assertNotIn("disabled", options)
 
-    def test_t0_15_listed_levels_render_exactly_as_before(self):
-        for geometry in ("conservative", "normal", "off"):
+    def test_t0_15_every_level_is_offered_and_none_is_disabled(self):
+        self.assertEqual(set(WORKBENCH_GEOMETRY_LEVELS),
+                         set(vector_cleanroom.GEOMETRY_LEVELS))
+        for geometry in WORKBENCH_GEOMETRY_LEVELS:
             with self.subTest(geometry=geometry):
-                expected = "".join(
-                    f'<option value="{value}"'
-                    + (" selected" if value == geometry else "")
-                    + f">{value}</option>"
-                    for value in ("conservative", "normal", "off"))
-                self.assertEqual(self._geometry_select(geometry), expected)
+                options = self._geometry_select(geometry)
+                self.assertEqual(options, self._listed_options(geometry))
+                self.assertNotIn("disabled", options)
+
+    def test_t0_15_result_without_a_level_keeps_showing_conservative(self):
+        # Made before regular became the default, so made at conservative.
+        report = {"input": "icon.png", "options": {"background": "auto"}}
+        requested, effective, _fallback = workbench._report_options(report)
+        self.assertEqual((requested["geometry"], effective["geometry"]),
+                         ("conservative", "conservative"))
+        options = self._geometry_select(None)
+        self.assertEqual(options, self._listed_options("conservative"))
+        self.assertNotIn("disabled", options)
+
+    def test_t0_15_unknown_level_renders_selected_disabled_option(self):
+        options = self._geometry_select("experimental")
+        self.assertEqual(
+            options,
+            self._listed_options(None)
+            + '<option value="experimental" selected disabled>experimental</option>')
 
     def _server(self, output, inputs):
         patcher = mock.patch.multiple(workbench, OUTPUT_DIR=output,
@@ -624,7 +750,7 @@ class WorkbenchInterimGeometryLevelTests(unittest.TestCase):
         response = connection.getresponse()
         return response.status, json.loads(response.read().decode("utf-8"))
 
-    def test_t0_15_rerun_posting_unlisted_level_gets_400_message(self):
+    def test_t0_15_rerun_accepts_every_level_and_refuses_unknown_ones(self):
         output, inputs = self.root / "output", self.root / "input"
         (output / "result_icon").mkdir(parents=True)
         inputs.mkdir()
@@ -633,18 +759,18 @@ class WorkbenchInterimGeometryLevelTests(unittest.TestCase):
             json.dumps({"input": "icon.png"}), encoding="utf-8")
         port = self._server(output, inputs)
         with mock.patch.object(workbench, "_enqueue_job", return_value=7) as enqueue:
-            for geometry in ("regular", "experimental"):
+            for geometry in ("experimental", "Regular", "regular "):
                 with self.subTest(geometry=geometry):
                     status, body = self._rerun(port, geometry=geometry,
                                                background="auto")
                     self.assertEqual(status, 400)
                     self.assertEqual(body, {"error": GEOMETRY_400_MESSAGE})
-            status, body = self._rerun(port, geometry="conservative",
+            status, body = self._rerun(port, geometry="regular",
                                        background="sideways")
             self.assertEqual((status, body),
                              (400, {"error": "invalid background option"}))
             enqueue.assert_not_called()
-            for geometry in ("conservative", "normal", "off"):
+            for geometry in WORKBENCH_GEOMETRY_LEVELS:
                 with self.subTest(geometry=geometry):
                     enqueue.reset_mock()
                     status, body = self._rerun(port, geometry=geometry,

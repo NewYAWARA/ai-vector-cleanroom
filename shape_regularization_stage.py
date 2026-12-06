@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Opt-in source-evidence shape regularization (``--geometry regular``).
+"""Source-evidence shape regularization (``--geometry regular``).
 
 The stage replaces a traced outline only where the original source pixels
 cannot tell it apart from a regular shape.  It runs only at the ``regular``
-geometry level, after source reconstruction and before curve refit; the
-existing levels never reach this module.
+geometry level (the default), after source reconstruction and before curve
+refit; the conservative, normal and off levels never reach this module.
 
 This file holds the stage's constants, its native mapping, the
 document-level applicability checks, the decision interface generators are

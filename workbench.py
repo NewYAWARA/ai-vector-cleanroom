@@ -1095,6 +1095,8 @@ def _report_options(report):
     requested = dict(report.get("options_requested", legacy) or legacy)
     effective = dict(report.get("options_effective", legacy) or legacy)
     fallback = dict(report.get("auto_fallback", {}) or {})
+    # A report that records no geometry level predates regular as the default
+    # level, so it keeps showing conservative, the previous default.
     requested.setdefault(
         "geometry", report.get("geometry_level", "conservative"))
     effective.setdefault(
@@ -1576,7 +1578,7 @@ async function refresh(){
    ((r.history||[]).length?'<details><summary>歷史版本 '+r.history.length+'</summary><div class="sub">'+hist+'</div></details>':'')+
    '<details><summary>此圖重跑</summary><div class="opts">'+
     '背景 <select class="o" data-k="background">'+optionSet(['auto','keep','transparent'],eo.background||'auto')+'</select>'+ 
-    '幾何 <select class="o" data-k="geometry">'+optionSet(['conservative','normal','off'],eo.geometry||'conservative')+'</select>'+ 
+    '幾何 <select class="o" data-k="geometry">'+optionSet(['regular','conservative','normal','off'],eo.geometry||'conservative')+'</select>'+ 
     '筆畫 <select class="o" data-k="strokes">'+optionSet(['on','off'],eo.strokes||'on')+'</select>'+ 
     '漸層 <select class="o" data-k="gradients">'+optionSet(['on','off'],eo.gradients||'on')+'</select>'+ 
     '色數 <input type="number" class="o" data-k="colors" value="'+esc(eo.colors??0)+'" min="0" max="64" title="0=自動，或 2–64" style="width:56px">'+
@@ -1818,20 +1820,19 @@ class Handler(BaseHTTPRequestHandler):
                           "colors", "curve_error_percent") if k in qs}
             choices = {
                 "background": {"auto", "keep", "transparent"},
-                "geometry": {"conservative", "normal", "off"},
+                "geometry": {"regular", "conservative", "normal", "off"},
                 "strokes": {"on", "off"},
                 "gradients": {"on", "off"},
             }
             for key, allowed in choices.items():
                 if key in overrides and overrides[key] not in allowed:
                     if key == "geometry":
-                        # Interim until the workbench offers every level: a
-                        # result made with another level (for example from
-                        # the command line) must not silently rerun as one
-                        # of the listed levels.
+                        # A level the workbench does not offer (for example
+                        # one recorded by another version) must not silently
+                        # rerun as one of the listed levels.
                         return self._send(400, json.dumps(
-                            {"error": "此結果使用的幾何等級尚未在工作台開放，"
-                                      "請改選其他等級重跑，或改用命令列。"},
+                            {"error": "此結果記錄的幾何等級不是本版提供的等級，"
+                                      "請改選其他等級重跑。"},
                             ensure_ascii=False), "application/json")
                     return self._send(400, json.dumps(
                         {"error": f"invalid {key} option"}),

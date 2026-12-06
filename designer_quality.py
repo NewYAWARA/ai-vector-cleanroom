@@ -3038,8 +3038,8 @@ def audit_designer_quality(
         ),
     }
     if shape_gate is not None:
-        # Only runs whose opt-in stage committed a record or left a
-        # regularity claim carry this key.
+        # Only runs whose shape-regularization stage committed a record or
+        # left a regularity claim carry this key.
         result["shape_regularity_gate"] = shape_gate
     # Fail early during development if a future edit leaks NaN or an XML object.
     json.dumps(result, ensure_ascii=False, allow_nan=False)
