@@ -276,7 +276,12 @@ def _build_segment_bvh(segment_low, segment_high, centres, indices, leaf_size):
     spread = np.ptp(local_centres, axis=0)
     axis = int(np.argmax(spread))
     order = np.argsort(local_centres[:, axis], kind="stable")
+    # Only ``ordered`` is needed below.  Released here, the other arrays
+    # no longer stay alive through the whole recursion beneath this node
+    # (three arrays per level, about 48 bytes per segment over the tree).
+    del local_centres, spread
     ordered = indices[order]
+    del order
     middle = len(ordered) // 2
     left = _build_segment_bvh(
         segment_low, segment_high, centres, ordered[:middle], leaf_size)
@@ -285,7 +290,100 @@ def _build_segment_bvh(segment_low, segment_high, centres, indices, leaf_size):
     return _SegmentBVHNode(bounds, left=left, right=right)
 
 
-def _prepare_polyline_segments(polyline, *, leaf_size):
+# Nodes with more segments than this compute their centres one axis at a
+# time in _build_segment_bvh_lean: two arrays of floats per node at most.
+_BVH_LEAN_ROWS = 1 << 15
+
+
+def _build_segment_bvh_lean(starts, ends, delta, order, first, last,
+                            leaf_size):
+    """_build_segment_bvh over projection boxes, built in place.
+
+    The node holds the segments ``order[first:last]``.  Splits, leaves and
+    bounds are those of _build_segment_bvh with the projection boxes of
+    _prepare_polyline_segments: centres are fl(start + fl(0.5 * delta)) in
+    the same node order, so the stable sorts and splits are identical; the
+    children are written back into ``order`` instead of new arrays, and a
+    leaf keeps its sorted slice of ``order`` as its indices.  A leaf box is
+    nextafter of the min/max over its segments of (start, end, fl(start +
+    delta)), which equals the min/max of the widened boxes because nextafter
+    is increasing, and a parent's bounds are the min/max of its children's,
+    the same values as over all its segments (a lower bound is never -0.0
+    and an upper bound never +0.0, so no signed-zero tie can differ).  For
+    finite coordinates up to 1e150 no step can overflow or become invalid.
+    Memory: ``order`` (kept by the leaves) plus at most a few arrays of the
+    node's size, instead of the box and centre arrays and one index array
+    per level of _build_segment_bvh.
+    """
+    count = last - first
+    index = order[first:last]
+    if count <= leaf_size:
+        index.sort(kind="stable")
+        start = starts[index]
+        end = ends[index]
+        reached = delta[index]
+        reached += start
+        low = np.minimum(start, end)
+        np.minimum(low, reached, out=low)
+        high = np.maximum(start, end, out=end)
+        np.maximum(high, reached, out=high)
+        bounds = np.empty(4, dtype=np.float64)
+        np.nextafter(low.min(axis=0), -np.inf, out=bounds[:2])
+        np.nextafter(high.max(axis=0), np.inf, out=bounds[2:])
+        return _SegmentBVHNode(bounds, indices=index)
+    if count > _BVH_LEAN_ROWS:
+        spread = np.empty(2, dtype=np.float64)
+        for axis in (0, 1):
+            centre = starts[index, axis]
+            half = delta[index, axis]
+            half *= 0.5
+            centre += half
+            del half
+            spread[axis] = centre.max() - centre.min()
+            del centre
+        axis = int(np.argmax(spread))
+        centre = starts[index, axis]
+        half = delta[index, axis]
+        half *= 0.5
+        centre += half
+        del half
+        split = np.argsort(centre, kind="stable")
+    else:
+        centre = delta[index]
+        centre *= 0.5
+        centre += starts[index]
+        axis = int(np.argmax(np.ptp(centre, axis=0)))
+        split = np.argsort(centre[:, axis], kind="stable")
+    del centre
+    order[first:last] = index[split]
+    del split, index
+    middle = count // 2
+    left = _build_segment_bvh_lean(
+        starts, ends, delta, order, first, first + middle, leaf_size)
+    right = _build_segment_bvh_lean(
+        starts, ends, delta, order, first + middle, last, leaf_size)
+    bounds = np.empty(4, dtype=np.float64)
+    np.minimum(left.bounds[:2], right.bounds[:2], out=bounds[:2])
+    np.maximum(left.bounds[2:], right.bounds[2:], out=bounds[2:])
+    return _SegmentBVHNode(bounds, left=left, right=right)
+
+
+def _prepare_polyline_segments(polyline, *, leaf_size, projection_boxes=True,
+                               lean=False):
+    """Segment arrays and AABB tree for ``_bvh_nearest_squared``.
+
+    With ``projection_boxes`` (the default) and a polyline whose values are
+    all finite, each box spans min/max(start, end, start + delta) before the
+    outward widening, so it holds every projection the leaf can compute.
+    Otherwise the original start/end boxes are kept exactly.
+
+    ``lean`` builds that same tree in place (_build_segment_bvh_lean) when
+    the projection boxes apply: no box, centre or per-level index arrays,
+    so the build needs little more than the finished tree.  Its arithmetic
+    runs per node, so it is only meant for callers whose floating-point
+    signals cannot fire or are ignored (finite coordinates up to 1e150 with
+    underflow ignored); otherwise the arrays are built as before.
+    """
     polyline = np.asarray(polyline, dtype=np.float64)
     starts = polyline[:-1]
     ends = polyline[1:]
@@ -293,10 +391,41 @@ def _prepare_polyline_segments(polyline, *, leaf_size):
         raise ValueError("distance polyline must contain a segment")
     delta = ends - starts
     denominator = np.sum(delta * delta, axis=1)
+    if lean and projection_boxes and np.isfinite(polyline).all():
+        order = np.arange(len(starts), dtype=np.intp)
+        tree = _build_segment_bvh_lean(
+            starts, ends, delta, order, 0, len(starts), int(leaf_size))
+        return starts, delta, denominator, tree
     # Expand every leaf box outwards by one representable value.  AABB
     # pruning must remain conservative even at a floating-point boundary.
     segment_low = np.nextafter(np.minimum(starts, ends), -np.inf)
     segment_high = np.nextafter(np.maximum(starts, ends), np.inf)
+    if projection_boxes and np.isfinite(polyline).all():
+        # The leaf projects onto q = fl(start + fl(t * delta)) with t
+        # clipped to [0, 1] and delta = fl(end - start).  fl(t * delta) lies
+        # between 0 and delta, and rounding is monotonic, so q lies between
+        # start and fl(start + delta).  That computed end can overshoot `end`
+        # by many ulps when |start| >> |end|, and the old box then excluded
+        # the leaf's own projection: its lower bound could exceed the pair
+        # value, so pruning was not conservative and the answer depended on
+        # the visit order.  With fl(start + delta) inside the box (nextafter
+        # is monotonic, so widening the reached end separately gives the same
+        # box as widening the min/max of all three), every box lower bound
+        # is at most every pair value beneath it, pruning only drops segments
+        # that cannot beat the current best, and the traversal returns the
+        # minimum over all segments for any visit order or point block.
+        # The extra arithmetic is silenced so that the floating-point
+        # signals stay those of the original box computation above.  The
+        # boxes are widened in place and the reached ends released before
+        # the tree is built, so the tree's build holds nothing more than
+        # the original one.
+        with np.errstate(all="ignore"):
+            reached = starts + delta
+            np.minimum(segment_low, np.nextafter(reached, -np.inf),
+                       out=segment_low)
+            np.nextafter(reached, np.inf, out=reached)
+            np.maximum(segment_high, reached, out=segment_high)
+            del reached
     centres = starts + 0.5 * delta
     indices = np.arange(len(starts), dtype=np.intp)
     tree = _build_segment_bvh(
@@ -366,26 +495,932 @@ def _bvh_nearest_squared(points, prepared):
         visit(second, active)
 
     visit(tree, np.arange(len(points), dtype=np.intp))
+    # ``visit`` refers to itself: that cycle would keep this call's arrays
+    # (``best`` and the point block) alive until the garbage collector runs,
+    # a few hundred blocks later.  Clearing it frees them now.
+    del visit
     return best
+
+
+_GRID_NEIGHBOURS = np.asarray(
+    [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)], dtype=np.int64)
+
+# Below these sizes the grid cannot pay for itself: the traversal is then a
+# scan of few pairs, or of one small leaf per point.
+_GRID_MIN_PAIRS = 32768
+_GRID_MIN_SEGMENTS = 33
+
+# Up to this many query points are scanned against every segment instead of
+# building the traversal's tree.  Building the tree costs about 0.5 to 0.8
+# microseconds per segment and a scanned pair 8 to 15 ns, so the scan of 16
+# points costs at most about half of the tree alone.
+_DIRECT_MAX_POINTS = 16
+
+# Pairs per evaluation batch.  About 8192 pairs keep the temporaries of the
+# pair arithmetic in cache; four times as many cost about twice as much per
+# pair.
+_PAIR_BATCH = 8192
+
+# Segments per slice when a registration computes boxes and cells, and
+# entries per slice when it lists them: some hundred KiB of temporaries
+# each, whatever the polyline's length.
+_REGISTRATION_SEGMENTS = 16384
+_REGISTRATION_ENTRIES = 1 << 15
+
+# Points handed to the traversal per call after the grid.  Index arrays the
+# size of the traversal's own leaf temporaries (up to 512 KiB), kept alive
+# beside them, made the allocator commit fresh pages for those temporaries:
+# on Windows up to twice the page faults and 1.1 to 1.35 times the time of
+# the same traversal.  Pieces of this many indices stay far smaller.
+_TRAVERSE_CHUNK = 4096
+
+# The registrations of one call hold at most this many (cell, segment)
+# entries in total, summed over its passes.  A registration costs 40 to 100
+# ns per entry, so four entries per segment stay well below the cost of the
+# traversal's tree, the one cost the grid can save for every point; typical
+# polylines need one to three entries per segment in the first pass.  Each
+# query point the grid may certify adds a few entries: it saves that point's
+# traversal.
+_GRID_ENTRIES_PER_SEGMENT = 4
+_GRID_ENTRIES_PER_POINT = 8
+
+# Point states in _grid_nearest_squared live in its one float array, so a
+# call keeps no other array per point beside its output:
+#   -u    open: the point may go on to another pass, and u >= 0 is its
+#         smallest candidate value so far (inf before any), an upper bound
+#         attained by some segment (an open u = 0 is -0.0, sign set);
+#   +v    certified: v is the final value (finite, never -0.0);
+#   +inf  left to the traversal (or the direct scan).
+# Whether an open point's minimum over the long segments is already folded
+# into u takes one bit per point, allocated only once long segments exist.
+# Point states are scanned this many at a time (about one byte of
+# temporaries per point); coordinates, with several 16-byte temporaries per
+# point, _GRID_POINT_SLICE at a time.
+_GRID_WINDOW = 1 << 16
+_GRID_POINT_SLICE = 1 << 13
+
+# Up to this coordinate magnitude M no intermediate value can overflow: pair
+# values and box bounds stay below 32 * M**2, and the largest grid threshold
+# (cells grow at most 16-fold from at most 5.7 * M) below 8200 * M**2, both
+# under 1e304.  Beyond it overflow can turn pair values into inf or NaN, the
+# full scan stops being well defined, and the original path runs instead.
+_EXACT_MAGNITUDE = 1.0e150
+
+
+def _pair_squared_distances(points, starts, delta, denominator):
+    """Squared point-to-segment distance for (point, segment) pairs.
+
+    The arguments broadcast: aligned ``(n, 2)`` pairs, or ``(n, 1, 2)``
+    points against ``(1, m, 2)`` segments for an ``n x m`` table.  Every pair
+    goes through exactly the BVH leaf arithmetic: ox*dx + oy*dy, the same
+    guarded division and clip, then (px-qx)**2 + (py-qy)**2.  The coordinates
+    are only split apart, so each value is identical.
+    """
+    px, py = points[..., 0], points[..., 1]
+    sx, sy = starts[..., 0], starts[..., 1]
+    dx, dy = delta[..., 0], delta[..., 1]
+    numerator = (px - sx) * dx + (py - sy) * dy
+    parameter = np.divide(
+        numerator, denominator, out=np.zeros_like(numerator),
+        where=denominator > _EPS)
+    parameter = np.clip(parameter, 0.0, 1.0)
+    error_x = px - (sx + parameter * dx)
+    error_y = py - (sy + parameter * dy)
+    return error_x ** 2 + error_y ** 2
+
+
+def _long_minima(points, starts, delta, denominator, pair_batch):
+    """Minimum per-pair value of each point over all the given segments."""
+    output = np.empty(len(points), dtype=np.float64)
+    rows = max(1, int(pair_batch) // max(1, len(starts)))
+    table = (starts[None], delta[None], denominator[None])
+    for first in range(0, len(points), rows):
+        block = points[first:first + rows, None, :]
+        output[first:first + len(block)] = _pair_squared_distances(
+            block, *table).min(axis=1)
+    return output
+
+
+def _median(values):
+    """np.median of a non-empty 1-D float array without NaN, by partition.
+
+    The same value as np.median, whose first call also imports numpy.ma
+    (over a MiB of module objects), which the grid has no use for.
+    """
+    half = len(values) // 2
+    if len(values) % 2:
+        return float(np.partition(values, half)[half])
+    part = np.partition(values, (half - 1, half))
+    return float((part[half - 1] + part[half]) / 2.0)
+
+
+def _direct_nearest_squared(points, polyline, pair_batch=_PAIR_BATCH):
+    """The full scan itself: each point's minimum per-pair value over every
+    segment of ``polyline``.
+
+    Meant for a few points, where it is cheaper than building the
+    traversal's tree.  Segments are taken in slices of about
+    ``pair_batch // len(points)``, so memory stays bounded whatever the
+    polyline's length; delta and denominator are computed per slice exactly
+    as for the whole array, so every pair value is the traversal's.
+    """
+    best = np.full(len(points), np.inf, dtype=np.float64)
+    segment_count = len(polyline) - 1
+    if not len(points) or segment_count < 1:
+        return best
+    block = points[:, None, :]
+    step = max(1, int(pair_batch) // len(points))
+    for first in range(0, segment_count, step):
+        last = min(first + step, segment_count)
+        starts = polyline[first:last]
+        delta = polyline[first + 1:last + 1] - starts
+        denominator = np.sum(delta * delta, axis=1)
+        values = _pair_squared_distances(
+            block, starts[None], delta[None], denominator[None])
+        np.minimum(best, values.min(axis=1), out=best)
+    return best
+
+
+def _blocks_near_long(unique_x, unique_y, long_low, long_high):
+    """Whether each cell's 3x3 block touches a long segment's padded box."""
+    near = np.zeros(len(unique_x), dtype=bool)
+    if not len(long_low) or not len(unique_x):
+        return near
+    keep = ((long_low[:, 0] <= unique_x.max() + 1)
+            & (long_high[:, 0] >= unique_x.min() - 1)
+            & (long_low[:, 1] <= unique_y.max() + 1)
+            & (long_high[:, 1] >= unique_y.min() - 1))
+    low, high = long_low[keep], long_high[keep]
+    if len(low):
+        near = ((unique_x[:, None] + 1 >= low[None, :, 0])
+                & (unique_x[:, None] - 1 <= high[None, :, 0])
+                & (unique_y[:, None] + 1 >= low[None, :, 1])
+                & (unique_y[:, None] - 1 <= high[None, :, 1])).any(axis=1)
+    return near
+
+
+def _registration_cells(starts, ends, cell, origin, margin):
+    """First and last cells (floats) of the segments' padded boxes.
+
+    The box spans min/max(start, end, fl(start + delta)) with delta =
+    fl(end - start), which holds every projection the pair arithmetic can
+    compute (see _prepare_polyline_segments); ``margin`` covers the
+    rounding of the cell arithmetic.
+    """
+    reached = ends - starts
+    reached += starts
+    low = np.minimum(starts, ends)
+    np.minimum(low, reached, out=low)
+    high = np.maximum(starts, ends)
+    np.maximum(high, reached, out=high)
+    del reached
+    low -= margin
+    low -= origin
+    low /= cell
+    np.floor(low, out=low)
+    high += margin
+    high -= origin
+    high /= cell
+    np.floor(high, out=high)
+    return low, high
+
+
+def _grid_registration(starts, ends, cell, origin, margin, stride, *,
+                       max_cells_per_segment, max_long_segments, pair_budget,
+                       long_index=None,
+                       segment_slice=_REGISTRATION_SEGMENTS,
+                       entry_slice=_REGISTRATION_ENTRIES):
+    """Register short segments in every cell their padded box touches.
+
+    Each segment's box bounds every projection the pair arithmetic can
+    compute and ``margin`` covers the rounding of the cell arithmetic, so
+    each computed projection lies in a registered cell of its segment.
+    Segments touching more than ``max_cells_per_segment`` cells are long
+    and kept apart, with their cell boxes.  A later pass passes the long
+    set of the first successful pass as ``long_index``; every other segment
+    was short then and touches even fewer of the larger cells now, so it is
+    registered.  Returns (sorted keys, segment per key, long indices, long
+    cell lows, long cell highs), or None when the long set or the
+    registration exceeds its budget; the entry total is known from per
+    segment counts before any array of that length exists.
+
+    The boxes and cells are computed ``segment_slice`` segments at a time
+    and the entries listed about ``entry_slice`` at a time straight into
+    one array, sorted once by (key, segment): about 12 bytes per entry plus
+    small slices, and no array per segment beyond a slice.
+    """
+    segment_count = len(starts)
+    given = long_index is not None
+    cached = {}
+
+    def slice_cells(first_segment, last_segment):
+        # Cells of the segments in [first_segment, last_segment), the long
+        # ones (with their cell boxes) zeroed.
+        if (first_segment, last_segment) in cached:
+            return cached.pop((first_segment, last_segment))
+        first, last = _registration_cells(
+            starts[first_segment:last_segment], ends[first_segment:last_segment],
+            cell, origin, margin)
+        spans = last - first
+        spans += 1.0
+        # Cell counts are small integers, exact in floating point.
+        cells = spans[:, 0] * spans[:, 1]
+        if given:
+            mask = np.zeros(last_segment - first_segment, dtype=bool)
+            inside = long_index[(long_index >= first_segment)
+                                & (long_index < last_segment)]
+            mask[inside - first_segment] = True
+        else:
+            mask = cells > max_cells_per_segment
+        return first, last, spans, cells, mask
+
+    found = []
+    long_low = []
+    long_high = []
+    found_count = 0
+    total = 0.0
+    widest = 0
+    key_low = key_high = 0
+    for start in range(0, segment_count, segment_slice):
+        stop = min(start + segment_slice, segment_count)
+        first, last, spans, cells, mask = slice_cells(start, stop)
+        if mask.any():
+            if not given:
+                found.append(start + np.flatnonzero(mask))
+                found_count += len(found[-1])
+                if found_count > max_long_segments:
+                    return None
+            long_low.append(first[mask].astype(np.int64))
+            long_high.append(last[mask].astype(np.int64))
+            cells[mask] = 0.0
+        total += float(cells.sum())
+        if total > pair_budget:
+            return None
+        short = cells > 0.0
+        if short.any():
+            widest = max(widest, int(cells.max()))
+            lows = (first[short, 0].astype(np.int64) * stride
+                    + first[short, 1].astype(np.int64))
+            highs = (last[short, 0].astype(np.int64) * stride
+                     + last[short, 1].astype(np.int64))
+            key_low = min(key_low, int(lows.min()))
+            key_high = max(key_high, int(highs.max()))
+        if stop == segment_count and start == 0:
+            # A single slice is listed from the same arrays.
+            cached[(start, stop)] = (first, last, spans, cells, mask)
+    if not given:
+        long_index = (np.concatenate(found) if found
+                      else np.zeros(0, dtype=np.intp))
+    long_low = (np.concatenate(long_low) if long_low
+                else np.zeros((0, 2), dtype=np.int64))
+    long_high = (np.concatenate(long_high) if long_high
+                 else np.zeros((0, 2), dtype=np.int64))
+    total = int(total)
+    small = np.int32 if max(total, segment_count) < 2 ** 31 else np.int64
+    # (key << shift | segment), shift bits holding every segment index,
+    # sorted in place gives the order of a stable sort by key of the
+    # segment-major list, which the other path sorts with two more arrays
+    # of keys and an order.  Cells are at least 1e-5 of the coordinate
+    # magnitude, so keys stay far below 2 ** 40 and the packed form fits
+    # whenever keys are not negative.
+    shift = max(1, (segment_count - 1).bit_length())
+    packed = bool(total and key_low >= 0 and key_high < 1 << (63 - shift))
+    key = np.empty(total, dtype=np.int64)
+    segment = None if packed else np.empty(total, dtype=small)
+    step = max(1, min(segment_slice, int(entry_slice) // max(1, widest)))
+    if (0, segment_count) in cached and step < segment_count:
+        cached.clear()
+    offset = 0
+    for start in range(0, segment_count if total else 0, step):
+        stop = min(start + step, segment_count)
+        first, last, spans, cells, mask = slice_cells(start, stop)
+        cells[mask] = 0.0
+        counts = cells.astype(np.int64)
+        listed = int(counts.sum())
+        if not listed:
+            continue
+        # Entry e of a segment with an sx x sy box is cell (x0 + e // sy,
+        # y0 + e % sy): key = base + (e // sy) * stride + e % sy.
+        base = (first[:, 0].astype(np.int64) * stride
+                + first[:, 1].astype(np.int64))
+        within = np.arange(listed, dtype=np.int64)
+        within -= np.repeat(np.cumsum(counts) - counts, counts)
+        span_y = np.repeat(spans[:, 1].astype(np.int64), counts)
+        column = within // span_y
+        span_y *= column
+        within -= span_y
+        del span_y
+        part = np.repeat(base, counts)
+        column *= int(stride)
+        part += column
+        part += within
+        del column, within
+        owner = np.repeat(np.arange(start, stop, dtype=np.int64), counts)
+        if packed:
+            part <<= shift
+            part |= owner
+        else:
+            segment[offset:offset + listed] = owner
+        key[offset:offset + listed] = part
+        offset += listed
+        del part, owner
+    if packed:
+        key.sort()
+        segment = np.empty(total, dtype=small)
+        low_bits = (1 << shift) - 1
+        for start in range(0, total, entry_slice):
+            segment[start:start + entry_slice] = (
+                key[start:start + entry_slice] & low_bits)
+        key >>= shift
+    elif total:
+        order = np.argsort(key, kind="stable")
+        key = key[order]
+        segment = segment[order]
+        del order
+    return key, segment, long_index, long_low, long_high
+
+
+def _candidate_minima(points, chosen, cell_of, run_start, run_count,
+                      point_counts, source, segments, pair_batch, values):
+    """values[chosen] = smallest per-pair value over each point's runs.
+
+    Point i's candidates are ``source[run_start[c, k]:...+run_count[c, k]]``
+    for its cell c = cell_of[i] and every run k; ``point_counts`` holds
+    their totals, all positive.  Pairs are expanded about ``pair_batch``
+    at a time, so memory stays bounded whatever the total.
+    """
+    starts, delta, denominator = segments
+    ends = np.cumsum(point_counts)
+    first = 0
+    while first < len(chosen):
+        base = int(ends[first - 1]) if first else 0
+        last = max(first + 1, int(np.searchsorted(
+            ends, base + pair_batch, side="right")))
+        batch = chosen[first:last]
+        batch_count = point_counts[first:last]
+        lengths = run_count[cell_of[batch]].ravel()
+        position = (np.repeat(run_start[cell_of[batch]].ravel()
+                              - (np.cumsum(lengths) - lengths), lengths)
+                    + np.arange(int(ends[last - 1]) - base))
+        pair_segment = source[position]
+        pair_values = _pair_squared_distances(
+            points[np.repeat(batch, batch_count)], starts[pair_segment],
+            delta[pair_segment], denominator[pair_segment])
+        values[batch] = np.minimum.reduceat(
+            pair_values, np.cumsum(batch_count) - batch_count)
+        first = last
+
+
+def _grid_query(points, segments, registration, cell, origin, stride,
+                pair_budget, *, long_minima=None, pair_batch=_PAIR_BATCH,
+                max_point_candidates=4096, dense_points=4,
+                max_dense_candidates=32):
+    """Candidate minima and certificates for one point block, or None.
+
+    Returns ``(values, certified, dense)``.  ``values[i]`` is the smallest
+    per-pair value among the candidates evaluated for point i (inf when
+    there were none), so it is always attained by some segment; a certified
+    value is the minimum over every segment.  None means the pairs the
+    block could evaluate exceed ``pair_budget``; that is decided from
+    per-cell counts, before any candidate list exists.
+
+    ``dense`` marks points whose cell holds at least ``dense_points`` of the
+    block's points.  The traversal handles such points in spatially
+    coherent blocks, where one point costs it about one leaf (32 to 64
+    pairs), so they are evaluated only with at most
+    ``max_dense_candidates`` candidates, listed once per cell without
+    repeats; other points with at most ``max_point_candidates`` listed
+    candidates (repeats included).  The rest stay uncertified.  A segment
+    fills at most the 9 cells of a block, so a dense cell whose block holds
+    more than 9 times ``max_dense_candidates`` entries is decided by its
+    count alone, like any cell over its cap; the other dense cells are
+    deduplicated in batches of about ``pair_batch`` entries.
+
+    ``long_minima(mask)`` returns, for ``points[mask]``, a value attained
+    by some segment and at most the minimum over all long segments (the
+    caller may reuse earlier results); without it that minimum is computed
+    here.  Pairs are evaluated in batches of about ``pair_batch``.
+    """
+    starts, delta, denominator = segments
+    sorted_key, sorted_segment, long_index, long_low, long_high = registration
+    cells = np.floor((points - origin) / cell).astype(np.int64)
+    unique_keys, inverse = np.unique(
+        cells[:, 0] * stride + cells[:, 1], return_inverse=True)
+    inverse = inverse.reshape(-1)
+    unique_x = unique_keys // stride
+    unique_y = unique_keys - unique_x * stride
+    neighbour_keys = (
+        (unique_x[:, None] + _GRID_NEIGHBOURS[None, :, 0]) * stride
+        + unique_y[:, None] + _GRID_NEIGHBOURS[None, :, 1])
+    # Each point's candidates are the 9 runs of the sorted registration
+    # that belong to its cell's 3x3 block.
+    run_start = np.searchsorted(sorted_key, neighbour_keys, side="left")
+    run_count = np.searchsorted(sorted_key, neighbour_keys, side="right")
+    run_count -= run_start
+    del neighbour_keys
+    block_count = run_count.sum(axis=1)
+    cell_points = np.bincount(inverse, minlength=len(unique_keys))
+    dense_cell = cell_points >= dense_points
+    # A dense cell's points share its block's segments: listed once, without
+    # repeats, they cost each point only the distinct segments.  Any other
+    # cell lists its entries as they are.
+    dedupe = (dense_cell & (block_count > 0)
+              & (block_count <= 9 * max_dense_candidates))
+    listed = ~dedupe & (block_count <= np.where(
+        dense_cell, 0, max_point_candidates))
+    # Lower bound on the pairs to evaluate (a deduplicated cell keeps at
+    # least a ninth of its entries).
+    lower = np.where(listed, block_count,
+                     np.where(dedupe, -(-block_count // 9), 0))
+    if (int(np.dot(cell_points, lower)) > pair_budget
+            or int(block_count[dedupe].sum()) > pair_budget):
+        return None
+    distinct = np.zeros(len(unique_keys), dtype=np.int64)
+    distinct_source = sorted_segment[:0]
+    dedupe_cells = np.flatnonzero(dedupe)
+    if len(dedupe_cells):
+        segment_count = len(starts)
+        sizes = np.cumsum(block_count[dedupe_cells])
+        parts = []
+        first = 0
+        while first < len(dedupe_cells):
+            base = int(sizes[first - 1]) if first else 0
+            last = max(first + 1, int(np.searchsorted(
+                sizes, base + pair_batch, side="right")))
+            group = dedupe_cells[first:last]
+            lengths = run_count[group].ravel()
+            position = (np.repeat(run_start[group].ravel()
+                                  - (np.cumsum(lengths) - lengths), lengths)
+                        + np.arange(int(sizes[last - 1]) - base))
+            code = (np.repeat(np.arange(len(group)), block_count[group])
+                    * segment_count + sorted_segment[position])
+            del position
+            # The sorted distinct codes, exactly as np.unique returns them;
+            # its first call without return_inverse would also import
+            # numpy.ma, about a MiB of module objects.
+            code.sort()
+            if len(code) > 1:
+                fresh = np.empty(len(code), dtype=bool)
+                fresh[0] = True
+                np.not_equal(code[1:], code[:-1], out=fresh[1:])
+                code = code[fresh]
+                del fresh
+            owner = code // segment_count
+            found = np.bincount(owner, minlength=len(group))
+            keep = found <= max_dense_candidates
+            kept = keep[owner]
+            parts.append(code[kept] - owner[kept] * segment_count)
+            distinct[group[keep]] = found[keep]
+            first = last
+        distinct_source = np.concatenate(parts)
+    deduped = distinct > 0
+    evaluated_cell = listed | deduped
+    pairs = np.where(listed, block_count, distinct)
+    if int(np.dot(cell_points, np.where(evaluated_cell, pairs, 0))) > \
+            pair_budget:
+        return None
+    evaluated = evaluated_cell[inverse]
+    values = np.full(len(points), np.inf, dtype=np.float64)
+    chosen = np.flatnonzero(listed[inverse] & (block_count[inverse] > 0))
+    if len(chosen):
+        _candidate_minima(points, chosen, inverse, run_start, run_count,
+                          block_count[inverse[chosen]], sorted_segment,
+                          segments, pair_batch, values)
+    chosen = np.flatnonzero(deduped[inverse])
+    if len(chosen):
+        distinct_start = np.cumsum(distinct) - distinct
+        _candidate_minima(points, chosen, inverse, distinct_start[:, None],
+                          distinct[:, None], distinct[inverse[chosen]],
+                          distinct_source, segments, pair_batch, values)
+    if len(long_index):
+        # A long segment whose padded cell box misses a block projects
+        # outside it, so it only matters where its box touches the block.
+        near = evaluated & _blocks_near_long(
+            unique_x, unique_y, long_low, long_high)[inverse]
+        if near.any():
+            if long_minima is None:
+                found = _long_minima(
+                    points[near], starts[long_index], delta[long_index],
+                    denominator[long_index], pair_batch)
+            else:
+                found = long_minima(near)
+            values[near] = np.minimum(values[near], found)
+    # Certificate.  Every computed projection of a registered segment lies
+    # in one of its registered cells, and the 3x3 block around a point's
+    # cell holds every location within one cell of the point.  So a segment
+    # registered only outside the block, or a long segment whose box misses
+    # it, has a value of at least cell**2 up to rounding far below the 1e-6
+    # relative slack.  A value at or below the threshold, found among the
+    # block's candidates plus every long segment whenever one touches the
+    # block, is therefore the minimum over all segments.  Extra or repeated
+    # candidates never break this argument.
+    certified = evaluated & (values <= (cell * (1.0 - 1.0e-6)) ** 2)
+    return values, certified, dense_cell[inverse]
+
+
+def _grid_nearest_squared(points, polyline, traverse, *, passes=3,
+                          growth=4.0, max_cells_per_segment=64,
+                          max_long_segments=64, point_chunk=4096,
+                          pair_budget=1_000_000,
+                          small_problem=_GRID_MIN_PAIRS,
+                          min_certified_share=0.5, pair_batch=_PAIR_BATCH,
+                          max_point_candidates=4096,
+                          max_dense_candidates=32,
+                          max_segment_share=0.5,
+                          min_segments=_GRID_MIN_SEGMENTS,
+                          entries_per_segment=_GRID_ENTRIES_PER_SEGMENT,
+                          entries_per_point=_GRID_ENTRIES_PER_POINT,
+                          direct_points=_DIRECT_MAX_POINTS,
+                          traverse_chunk=_TRAVERSE_CHUNK):
+    """Squared full-scan distances: grid certificates, traversal for the rest.
+
+    ``traverse(indices)`` must return the exact full-scan values for
+    ``points[indices]``.  A certified value is the minimum of identical
+    per-pair numbers over a candidate set that provably contains the
+    minimiser, so it equals the full scan as well.  Non-finite inputs,
+    coordinates beyond 1e150, fewer than ``min_segments`` segments (where
+    the traversal is a plain scan of one leaf) and at most ``small_problem``
+    pairs are traversed outright.  When at most ``direct_points`` points
+    are left uncertified they are scanned against every segment instead
+    (``_direct_nearest_squared``, the full scan itself), so the traversal's
+    tree is only built when more remain.
+
+    Up to ``passes`` passes run with cells growing by ``growth``.  The grid
+    only spends work that it can recover, decided from sizes and counts:
+
+    * points farther from the polyline's bounding box than the last pass's
+      cell can never be certified; they skip the grid, and without any
+      other point the grid is skipped;
+    * all registrations together hold at most ``pair_budget`` entries, and
+      at most ``entries_per_point`` per point the grid may certify plus
+      ``entries_per_segment`` per segment while the tree can still be
+      avoided (at most ``direct_points`` points are certain to need the
+      traversal); when even one entry per short segment exceeds that, the
+      grid is skipped before any cell array is built;
+    * a pass runs only while more than ``direct_points`` points are open;
+    * long segments are fixed by the first pass whose registration succeeds;
+      a point's minimum over them is computed once, only when its block
+      touches one, and reused by later passes;
+    * a point in a dense cell (one holding several points of its chunk) is
+      evaluated only with at most ``max_dense_candidates`` candidates and
+      only once: the traversal visits such points in coherent blocks at
+      about one leaf each, so more grid work would not pay;
+    * after a pass that certifies less than ``min_certified_share`` of the
+      other points it processed, later passes take only points whose best
+      value so far already lies within their certificate radius (certain
+      to certify); the rest go straight to the traversal;
+    * blocks over ``pair_budget`` are rejected before their candidate lists
+      exist, pairs are evaluated in batches of ``pair_batch``, and points
+      with more than ``max_point_candidates`` candidates, or more than
+      ``max_segment_share`` of all segments, are traversed.
+
+    The traversal gets the uncertified points in index order, in pieces of
+    ``traverse_chunk`` indices (only the last one shorter), found by scanning
+    the point states in windows of the same length.  Memory stays close to
+    the original loop's: besides the output the grid keeps no array per
+    point (the states live in the output's signs, see _GRID_WINDOW) and
+    scans coordinates in small slices; per segment it holds delta and
+    denominator, which the traversal's tree holds as well, plus the current
+    registration, all released before the traversal; certified values held
+    while the tree is built take the place of the original loop's output,
+    since the fast path builds that tree in place (see
+    _build_segment_bvh_lean); and when no certified value has to be kept,
+    the tree is built before the output exists, as in the original loop.
+    """
+    count = len(points)
+    segment_count = len(polyline) - 1
+    hand_off = max(1, int(traverse_chunk))
+    window = _GRID_WINDOW
+
+    def traverse_all():
+        # Nothing to keep: the first piece builds the traversal's tree
+        # before the output is allocated, as in the original loop.
+        if not count:
+            return traverse(np.arange(0, dtype=np.intp))
+        output = None
+        for first in range(0, count, hand_off):
+            piece = np.arange(first, min(first + hand_off, count),
+                              dtype=np.intp)
+            values = traverse(piece)
+            if output is None:
+                output = np.empty(count, dtype=np.float64)
+            output[first:first + len(piece)] = values
+        return output
+
+    if count * segment_count <= small_problem or segment_count < min_segments:
+        return traverse_all()
+    if not (np.isfinite(points).all() and np.isfinite(polyline).all()):
+        return traverse_all()
+    magnitude = float(max(polyline.max(), -polyline.min(),
+                          points.max(), -points.min(), 1.0))
+    if magnitude > _EXACT_MAGNITUDE:
+        return traverse_all()
+    long_allowance = min(int(max_long_segments), segment_count)
+    # Every short segment takes at least one cell: beyond the pair budget
+    # no registration can succeed, so no cell array is built at all.
+    if segment_count - long_allowance > int(pair_budget):
+        return traverse_all()
+    best = None
+
+    def unsettled(part):
+        # Open (sign set) or left to the traversal (+inf).
+        return np.signbit(part) | (part == np.inf)
+
+    def finish():
+        # Uncertified points: a direct scan when few, else the traversal.
+        nonlocal best
+        left = 0
+        for first in range(0, count, window):
+            left += int(np.count_nonzero(unsettled(best[first:first + window])))
+        if not left:
+            return best
+        if left <= direct_points:
+            piece = np.concatenate([
+                first + np.flatnonzero(unsettled(best[first:first + window]))
+                for first in range(0, count, window)])
+            best[piece] = _direct_nearest_squared(
+                points[piece], polyline, pair_batch)
+            return best
+        if left == count:
+            best = None
+            return traverse_all()
+        # Indices found in one window are carried over to the next, so
+        # every piece but the last is full whatever the gaps.
+        pending = np.empty(0, dtype=np.intp)
+        for first in range(0, count, hand_off):
+            found = first + np.flatnonzero(
+                unsettled(best[first:first + hand_off]))
+            pending = np.concatenate((pending, found))
+            if len(pending) >= hand_off:
+                piece, pending = pending[:hand_off], pending[hand_off:]
+                best[piece] = traverse(piece)
+        if len(pending):
+            best[pending] = traverse(pending)
+        return best
+
+    starts = polyline[:-1]
+    ends = polyline[1:]
+    delta = ends - starts
+    denominator = np.sum(delta * delta, axis=1)
+    # The median spacing of consecutive points only sizes the cells; a
+    # fixed sample keeps it cheap and memory-light for huge point sets.
+    sample = (np.arange(count - 1) if count <= 65537 else
+              np.linspace(0, count - 2, 65536).astype(np.intp))
+    steps = points[sample + 1] - points[sample]
+    point_spacing = (_median(np.sqrt(np.sum(steps * steps, axis=1)))
+                     if len(steps) else 0.0)
+    del sample, steps
+    cell = max(2.0 * _median(np.sqrt(denominator)), point_spacing,
+               1.0e-5 * magnitude)
+    # A point farther from the polyline's bounding box than the last pass's
+    # cell has no segment within any certificate radius.
+    line_low = polyline.min(axis=0)
+    line_high = polyline.max(axis=0)
+    reach = cell * max(1.0, float(growth)) ** max(int(passes) - 1, 0)
+    # Every point starts open without a candidate (-inf); unreachable ones
+    # are left to the traversal (+inf).
+    best = np.full(count, -np.inf, dtype=np.float64)
+    unreachable = 0
+    for first in range(0, count, _GRID_POINT_SLICE):
+        block = points[first:first + _GRID_POINT_SLICE]
+        outside = np.maximum(line_low - block, block - line_high)
+        np.maximum(outside, 0.0, out=outside)
+        far = np.sum(outside * outside, axis=1) > reach * reach
+        best[first:first + _GRID_POINT_SLICE][far] = np.inf
+        unreachable += int(np.count_nonzero(far))
+    del block, outside, far
+    reachable = count - unreachable
+    allowance = int(entries_per_point) * reachable
+    if unreachable <= direct_points:
+        # The tree may still be avoided: that saving pays for entries.
+        allowance += int(entries_per_segment) * segment_count
+    allowance = min(int(pair_budget), allowance)
+    if not reachable or segment_count - long_allowance > allowance:
+        delta = denominator = None
+        return finish()
+    margin = 64.0 * np.finfo(np.float64).eps * magnitude
+    lowest = np.minimum(line_low, points.min(axis=0))
+    highest = np.maximum(line_high, points.max(axis=0))
+    # The traversal never evaluates more pairs per point than there are
+    # segments, so a point with candidates for more than this share of them
+    # is left to it.
+    segment_cap = int(segment_count * float(max_segment_share))
+    point_cap = min(int(max_point_candidates), segment_cap)
+    dense_cap = min(int(max_dense_candidates), segment_cap)
+    explore = True
+    long_index = None
+    folded = None
+    used = 0
+
+    def open_count():
+        total = 0
+        for first in range(0, count, window):
+            total += int(np.count_nonzero(
+                np.signbit(best[first:first + window])))
+        return total
+
+    def open_chunks():
+        # Open points in index order, point_chunk at a time.  Indices found
+        # in one slice are carried over to the next, so every chunk but the
+        # last is full and only a slice of indices exists at a time.
+        step = max(1, int(point_chunk))
+        pending = np.empty(0, dtype=np.intp)
+        for first in range(0, count, _GRID_POINT_SLICE):
+            found = np.flatnonzero(
+                np.signbit(best[first:first + _GRID_POINT_SLICE]))
+            found += first
+            pending = (np.concatenate((pending, found)) if len(pending)
+                       else found)
+            while len(pending) >= step:
+                yield pending[:step]
+                pending = pending[step:]
+        if len(pending):
+            yield pending
+
+    def long_minima(chunk):
+        # A point's minimum over the long segments is computed once and
+        # folded into its best value, and its bit in ``folded`` set.  Later
+        # passes return that best value instead: it is at most the long
+        # minimum and attained by some segment, so the candidate set still
+        # holds every long segment (plus earlier candidates, which never
+        # break a certificate).
+        def minima(mask):
+            index = chunk[mask]
+            byte = index >> 3
+            bit = np.left_shift(1, index & 7).astype(np.uint8)
+            fresh = (folded[byte] & bit) == 0
+            if fresh.any():
+                chosen = index[fresh]
+                value = _long_minima(
+                    points[chosen], starts[long_index], delta[long_index],
+                    denominator[long_index], pair_batch)
+                # Open entries are -u: the smaller u is the larger entry.
+                best[chosen] = np.maximum(best[chosen], -value)
+                np.bitwise_or.at(folded, byte[fresh], bit[fresh])
+            return -best[index]
+        return minima
+
+    for _pass in range(int(passes)):
+        threshold = (cell * (1.0 - 1.0e-6)) ** 2
+        if not explore:
+            # An open point's value is attained by some segment, so a value
+            # within this pass's radius puts the minimiser inside the
+            # point's block: the pass certifies it unless its candidates
+            # exceed a cap.  Points without such a value are left to the
+            # traversal.
+            for first in range(0, count, window):
+                part = best[first:first + window]
+                part[part < -threshold] = np.inf
+            # A view left bound here would keep ``best`` alive after finish()
+            # releases it for the traversal.
+            part = None
+        # A few open points cost less as a direct scan than a registration.
+        if open_count() <= direct_points:
+            break
+        origin = lowest - 2.0 * cell
+        stride = int(math.floor((highest[1] - origin[1]) / cell)) + 8
+        registration = _grid_registration(
+            starts, ends, cell, origin, margin, stride,
+            max_cells_per_segment=max_cells_per_segment,
+            max_long_segments=max_long_segments,
+            pair_budget=allowance - used, long_index=long_index)
+        if registration is None:
+            cell *= float(growth)
+            continue
+        used += len(registration[0])
+        long_index = registration[2]
+        if folded is None and len(long_index):
+            folded = np.zeros((count + 7) // 8, dtype=np.uint8)
+        processed = certified_total = 0
+        for chunk in open_chunks():
+            result = _grid_query(
+                points[chunk], (starts, delta, denominator), registration,
+                cell, origin, stride, pair_budget,
+                long_minima=long_minima(chunk), pair_batch=pair_batch,
+                max_point_candidates=point_cap,
+                max_dense_candidates=dense_cap)
+            if result is None:
+                processed += len(chunk)
+                continue
+            values, certified, dense = result
+            # Both are values attained by segments, and a certified value
+            # is the minimum over all of them, so the smaller one is right.
+            value = best[chunk]
+            np.negative(value, out=value)
+            np.minimum(value, values, out=value)
+            np.negative(value, out=value, where=~certified)
+            # A point in a dense cell gets one grid evaluation at most:
+            # uncertified, it goes straight to the traversal, which is
+            # cheap for such coherent points.
+            value[dense & ~certified] = np.inf
+            best[chunk] = value
+            processed += int(np.count_nonzero(~dense))
+            certified_total += int(np.count_nonzero(certified & ~dense))
+        registration = None
+        # The share counts the points that could go on to another pass.
+        explore = certified_total >= min_certified_share * processed
+        cell *= float(growth)
+    # Release the grid before the traversal builds its tree.
+    registration = delta = denominator = folded = None
+    return finish()
+
+
+def _exact_inputs(points, polyline):
+    """Finite coordinates small enough that no pair or box value overflows."""
+    for values in (points, polyline):
+        if not np.isfinite(values).all():
+            return False
+        if max(values.max(), -values.min()) > _EXACT_MAGNITUDE:
+            return False
+    return True
 
 
 def _nearest_distances(points, polyline, *, point_chunk=512,
                        segment_chunk=64):
-    """Exact point-to-polyline distance with conservative AABB pruning."""
+    """Exact point-to-polyline distance.
+
+    Contract: for finite inputs and a ``point_chunk`` of type ``int``, every
+    result equals the full scan, the square root of the minimum over all
+    segments of the per-pair value (ox*dx + oy*dy, guarded division, clip
+    to [0, 1], then (px-qx)**2 + (py-qy)**2), whatever the int
+    ``point_chunk`` and ``segment_chunk``.  Finite here means every
+    coordinate is finite and at most 1e150 in magnitude, so that no
+    intermediate value can overflow; beyond that the full scan itself can
+    turn into inf or NaN.  Up to 16 points are scanned against every
+    segment directly.  With at least 33 segments and more than 32768
+    point-segment pairs, a uniform grid first certifies the points whose
+    nearest segment it can pin down; every other point goes through the
+    AABB traversal, whose boxes hold every computed projection, or through
+    the direct scan when at most 16 are left.
+
+    Non-finite inputs (and larger coordinates, or arrays not shaped
+    (N, 2)) use the original boxes and traversal unchanged, so results,
+    warnings and errors are those of the previous implementation, which
+    is not always the full scan.  A ``point_chunk`` of any other type than
+    ``int`` (a numpy integer, say) runs the original loop as well, with the
+    projection boxes for finite inputs: its slicing arithmetic is the
+    original's, so a narrow integer type wraps or raises OverflowError
+    exactly as before and can leave part of the output unset (np.int8 and
+    np.uint8 do on long inputs), and the values the loop does compute are
+    the full scan.  With underflow reporting switched on
+    (``np.errstate(under=...)``) the grid and the direct scan are skipped
+    and floating-point signals come from the traversal alone.
+    """
     points = np.asarray(points, dtype=np.float64)
     polyline = np.asarray(polyline, dtype=np.float64)
     if isinstance(point_chunk, (bool, np.bool_)) or int(point_chunk) < 1:
         raise ValueError("point_chunk must be a positive integer")
     if isinstance(segment_chunk, (bool, np.bool_)) or int(segment_chunk) < 1:
         raise ValueError("segment_chunk must be a positive integer")
-    prepared = _prepare_polyline_segments(
-        polyline, leaf_size=int(segment_chunk))
-    output = np.empty(len(points), dtype=np.float64)
-    for point_start in range(0, len(points), point_chunk):
-        point_block = points[point_start:point_start + point_chunk]
-        best = _bvh_nearest_squared(point_block, prepared)
-        output[point_start:point_start + len(point_block)] = np.sqrt(best)
-    return output
+    # The original converts segment_chunk once more, for its tree, before
+    # any distance work.  Converting here keeps that second conversion, and
+    # whatever it warns, on every path, including those without a tree.
+    leaf_size = int(segment_chunk)
+    regular = (points.ndim == 2 and points.shape[1:] == (2,)
+               and polyline.ndim == 2 and polyline.shape[1:] == (2,)
+               and len(polyline) >= 2 and len(points) > 0)
+    exact = regular and _exact_inputs(points, polyline)
+    # A positive int cannot overflow the loop's slicing arithmetic, so the
+    # original loop could not have failed for it: the faster paths may skip
+    # that loop.  Other types keep it.
+    fast = (exact and type(point_chunk) is int
+            and np.geterr()["under"] == "ignore")
+    if fast and len(points) <= _DIRECT_MAX_POINTS:
+        best = _direct_nearest_squared(points, polyline)
+        return np.sqrt(best, out=best)
+    segment_count = len(polyline) - 1 if regular else 0
+    if not (fast and segment_count >= _GRID_MIN_SEGMENTS
+            and len(points) * segment_count > _GRID_MIN_PAIRS):
+        # The original loop; only exact inputs get the projection boxes, and
+        # on the fast path the same tree is built in place.
+        prepared = _prepare_polyline_segments(
+            polyline, leaf_size=leaf_size, projection_boxes=exact, lean=fast)
+        output = np.empty(len(points), dtype=np.float64)
+        for point_start in range(0, len(points), point_chunk):
+            point_block = points[point_start:point_start + point_chunk]
+            best = _bvh_nearest_squared(point_block, prepared)
+            output[point_start:point_start + len(point_block)] = np.sqrt(best)
+        return output
+    prepared = None
+
+    def traverse(indices):
+        nonlocal prepared
+        if prepared is None:
+            # Built in place: the grid may still hold certified values.
+            prepared = _prepare_polyline_segments(
+                polyline, leaf_size=leaf_size, lean=True)
+        best = np.empty(len(indices), dtype=np.float64)
+        for start in range(0, len(indices), point_chunk):
+            block = points[indices[start:start + point_chunk]]
+            best[start:start + len(block)] = _bvh_nearest_squared(
+                block, prepared)
+        return best
+
+    # Pieces of whole point_chunk blocks keep every block but the last full.
+    best = _grid_nearest_squared(
+        points, polyline, traverse,
+        traverse_chunk=point_chunk * max(1, _TRAVERSE_CHUNK // point_chunk))
+    return np.sqrt(best, out=best)
 
 
 def _quantile95(values):

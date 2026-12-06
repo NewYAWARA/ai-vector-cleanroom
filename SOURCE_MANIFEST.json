@@ -187,8 +187,8 @@
     },
     {
       "path": "geometry_error_optimizer.py",
-      "sha256": "BBC3CB48B16D627DEED48B7DD3D1D233800E030E34C90D3216F2C8A1B35900E4",
-      "size": 91951
+      "sha256": "FABED7470D4323430B67D8EA723AC89A0830E9266205FD139667C2D5192E7274",
+      "size": 142102
     },
     {
       "path": "gradient_candidate_groups.py",
@@ -677,8 +677,8 @@
     },
     {
       "path": "tests/test_geometry_error_optimizer.py",
-      "sha256": "CE1E680FC9824338351738A5EAE593C381AF5D7B8E96ED28C9E443B0EFF5530F",
-      "size": 49382
+      "sha256": "7FEAB0E9D0F88AFC4021AC0813FEDA081FE3B99B7C890C4A24FBA260D73EE067",
+      "size": 105478
     },
     {
       "path": "tests/test_gradient_candidate_groups.py",

@@ -58,6 +58,123 @@ def _reference_nearest_distances(points, polyline, *, point_chunk=256,
     return output
 
 
+def _frozen_original_prepare(polyline, *, leaf_size):
+    """Frozen start/end box construction from before the projection boxes."""
+    from geometry_error_optimizer import _build_segment_bvh
+
+    polyline = np.asarray(polyline, dtype=np.float64)
+    starts = polyline[:-1]
+    ends = polyline[1:]
+    if not len(starts):
+        raise ValueError("distance polyline must contain a segment")
+    delta = ends - starts
+    denominator = np.sum(delta * delta, axis=1)
+    segment_low = np.nextafter(np.minimum(starts, ends), -np.inf)
+    segment_high = np.nextafter(np.maximum(starts, ends), np.inf)
+    centres = starts + 0.5 * delta
+    indices = np.arange(len(starts), dtype=np.intp)
+    tree = _build_segment_bvh(
+        segment_low, segment_high, centres, indices, int(leaf_size))
+    return starts, delta, denominator, tree
+
+
+def _frozen_original_build(segment_low, segment_high, centres, indices,
+                           leaf_size):
+    """Frozen recursive tree build, as it was before any memory changes."""
+    from geometry_error_optimizer import _SegmentBVHNode
+
+    bounds = np.asarray((
+        float(segment_low[indices, 0].min()),
+        float(segment_low[indices, 1].min()),
+        float(segment_high[indices, 0].max()),
+        float(segment_high[indices, 1].max()),
+    ), dtype=np.float64)
+    if len(indices) <= leaf_size:
+        return _SegmentBVHNode(
+            bounds, indices=np.sort(indices, kind="stable"))
+    local_centres = centres[indices]
+    spread = np.ptp(local_centres, axis=0)
+    axis = int(np.argmax(spread))
+    order = np.argsort(local_centres[:, axis], kind="stable")
+    ordered = indices[order]
+    middle = len(ordered) // 2
+    left = _frozen_original_build(
+        segment_low, segment_high, centres, ordered[:middle], leaf_size)
+    right = _frozen_original_build(
+        segment_low, segment_high, centres, ordered[middle:], leaf_size)
+    return _SegmentBVHNode(bounds, left=left, right=right)
+
+
+def _frozen_projection_boxes(polyline):
+    """Frozen projection boxes: start, end and fl(start + delta), each
+    widened outwards by one value; plus the segment centres."""
+    polyline = np.asarray(polyline, dtype=np.float64)
+    starts, ends = polyline[:-1], polyline[1:]
+    delta = ends - starts
+    reached = starts + delta
+    low = np.minimum(np.nextafter(np.minimum(starts, ends), -np.inf),
+                     np.nextafter(reached, -np.inf))
+    high = np.maximum(np.nextafter(np.maximum(starts, ends), np.inf),
+                      np.nextafter(reached, np.inf))
+    return low, high, starts + 0.5 * delta
+
+
+def _tree_rows(tree):
+    """Every node of a tree in visit order: bounds and leaf indices."""
+    rows = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        leaf = None
+        if node.indices is not None:
+            leaf = (node.indices.dtype.str, node.indices.tobytes())
+        rows.append((node.bounds.dtype.str, node.bounds.shape,
+                     node.bounds.tobytes(), leaf))
+        if node.indices is None:
+            stack.extend((node.right, node.left))
+    return rows
+
+
+def _direct_registration(starts, ends, cell, origin, margin, stride, *,
+                         max_cells_per_segment, max_long_segments,
+                         pair_budget, long_index=None):
+    """Grid registration listed segment by segment, then sorted stably.
+
+    Each segment's box spans start, end and fl(start + delta), padded by
+    ``margin``; a segment over ``max_cells_per_segment`` cells is long
+    (unless ``long_index`` fixes the long set), and long segments are kept
+    apart with their cell boxes.
+    """
+    reached = starts + (ends - starts)
+    low = np.minimum(np.minimum(starts, ends), reached)
+    high = np.maximum(np.maximum(starts, ends), reached)
+    first = np.floor((low - margin - origin) / cell)
+    last = np.floor((high + margin - origin) / cell)
+    spans = last - first + 1.0
+    cells = spans[:, 0] * spans[:, 1]
+    if long_index is None:
+        long_index = np.flatnonzero(cells > max_cells_per_segment)
+        if len(long_index) > max_long_segments:
+            return None
+    short = np.ones(len(starts), dtype=bool)
+    short[long_index] = False
+    if cells[short].sum() > pair_budget:
+        return None
+    keys, owners = [], []
+    for index in np.flatnonzero(short):
+        x0, y0 = int(first[index, 0]), int(first[index, 1])
+        for dx in range(int(spans[index, 0])):
+            for dy in range(int(spans[index, 1])):
+                keys.append((x0 + dx) * stride + y0 + dy)
+                owners.append(index)
+    keys = np.asarray(keys, dtype=np.int64)
+    owners = np.asarray(owners, dtype=np.int64)
+    order = np.argsort(keys, kind="stable")
+    return (keys[order], owners[order], long_index,
+            first[long_index].astype(np.int64),
+            last[long_index].astype(np.int64))
+
+
 FAST = {
     "sampling_step_percent": 0.10,
     "max_samples_per_segment": 1024,
@@ -324,6 +441,1002 @@ def _loop_options_from_fit(compound_fit, tolerance_percent=0.20):
             "rejection_reasons": [],
         })
     return options
+
+
+def _same_bits(actual, expected):
+    actual = np.asarray(actual, dtype=np.float64)
+    expected = np.asarray(expected, dtype=np.float64)
+    return (actual.shape == expected.shape
+            and np.array_equal(actual.view(np.uint64), expected.view(np.uint64)))
+
+
+class GridNearestDistanceTests(unittest.TestCase):
+    """The grid prefilter must reproduce the frozen full scan bit for bit."""
+
+    @staticmethod
+    def _pixel_contour(radius=110.0, centre=(300.0, 260.0)):
+        # A source-like contour: the staircase boundary of a rasterised disc.
+        theta = np.linspace(0.0, 2.0 * np.pi, 2400, endpoint=False)
+        ring = np.column_stack((centre[0] + radius * np.cos(theta),
+                                centre[1] + radius * np.sin(theta)))
+        rounded = np.round(ring)
+        keep = np.r_[True, np.any(np.diff(rounded, axis=0) != 0.0, axis=1)]
+        contour = rounded[keep]
+        return np.vstack((contour, contour[:1]))
+
+    @staticmethod
+    def _dense_fit(radius=110.4, centre=(300.0, 260.0), count=24000):
+        # A fitted-curve-like sampling: smooth and far denser than pixels.
+        theta = np.linspace(0.0, 2.0 * np.pi, count + 1)
+        return np.column_stack((centre[0] + radius * np.cos(theta),
+                                centre[1] + radius * np.sin(theta)))
+
+    def _assert_matches_full_scan(self, points, polyline, **kwargs):
+        expected = _reference_nearest_distances(points, polyline)
+        actual = _nearest_distances(points, polyline, **kwargs)
+        self.assertTrue(_same_bits(actual, expected))
+
+    def test_dense_fit_and_pixel_contour_match_in_both_directions(self):
+        contour = self._pixel_contour()
+        fit = self._dense_fit()
+        self._assert_matches_full_scan(fit, contour)
+        self._assert_matches_full_scan(contour[:-1], fit)
+
+    def test_grid_resolves_typical_fit_measurements_without_traversal(self):
+        import geometry_error_optimizer as module
+
+        contour = self._pixel_contour()
+        fit = self._dense_fit()
+        with mock.patch.object(module, "_bvh_nearest_squared",
+                               wraps=module._bvh_nearest_squared) as traversal:
+            forward = _nearest_distances(fit, contour)
+            backward = _nearest_distances(contour[:-1], fit)
+        traversed = sum(len(call.args[0]) for call in traversal.call_args_list)
+        self.assertLess(traversed, 0.02 * (len(fit) + len(contour)))
+        self.assertTrue(np.all(np.isfinite(forward)))
+        self.assertTrue(np.all(np.isfinite(backward)))
+
+    def test_points_and_segments_on_cell_boundaries_match(self):
+        # Unit segments on integer grid lines and integer query points put
+        # many coordinates exactly on cell edges of the 2-unit grid.
+        side = np.arange(0.0, 200.0, 1.0)
+        square = np.vstack((
+            np.column_stack((side, np.zeros_like(side))),
+            np.column_stack((np.full_like(side, 200.0), side)),
+            np.column_stack((200.0 - side, np.full_like(side, 200.0))),
+            np.column_stack((np.zeros_like(side), 200.0 - side)),
+            [[0.0, 0.0]]))
+        lattice = np.stack(np.meshgrid(np.arange(-6.0, 207.0, 3.0),
+                                       np.arange(-6.0, 207.0, 3.0)),
+                           axis=-1).reshape(-1, 2)
+        self._assert_matches_full_scan(lattice, square)
+
+    def test_far_points_long_segments_and_repeated_vertices_match(self):
+        rng = np.random.default_rng(20261205)
+        wiggle = np.column_stack((np.linspace(0.0, 400.0, 3000),
+                                  50.0 + 3.0 * np.sin(np.linspace(0.0, 60.0, 3000))))
+        mixed = np.vstack(([[-500.0, -500.0], [900.0, -500.0]], wiggle,
+                           [[900.0, 700.0], [-500.0, 700.0], [-500.0, -500.0]]))
+        repeated = np.repeat(mixed, 2, axis=0)
+        far = rng.uniform(-2000.0, 2000.0, size=(400, 2))
+        near = wiggle[::7] + rng.normal(scale=0.4, size=(len(wiggle[::7]), 2))
+        for polyline in (mixed, repeated):
+            for points in (far, near, np.vstack((near, far))):
+                with self.subTest(segments=len(polyline) - 1, points=len(points)):
+                    self._assert_matches_full_scan(points, polyline)
+
+    def test_offset_and_tiny_coordinates_match(self):
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        for scale, offset in ((1.0, 1.0e6), (1.0e-6, 0.0), (1.0e3, -4.0e7)):
+            with self.subTest(scale=scale, offset=offset):
+                self._assert_matches_full_scan(fit * scale + offset,
+                                               contour * scale + offset)
+                self._assert_matches_full_scan(contour[:-1] * scale + offset,
+                                               fit * scale + offset)
+
+    def test_budget_and_long_segment_limits_fall_back_exactly(self):
+        from geometry_error_optimizer import (
+            _bvh_nearest_squared, _grid_nearest_squared,
+            _prepare_polyline_segments)
+
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        prepared = _prepare_polyline_segments(contour, leaf_size=64)
+        expected = _bvh_nearest_squared(fit, prepared)
+        self.assertTrue(_same_bits(
+            np.sqrt(expected), _reference_nearest_distances(fit, contour)))
+        traversed = []
+
+        def traverse(indices):
+            traversed.append(len(indices))
+            return _bvh_nearest_squared(fit[indices], prepared)
+
+        for options in ({"pair_budget": 500}, {"pair_budget": 20000},
+                        {"max_long_segments": 0, "max_cells_per_segment": 1},
+                        {"point_chunk": 7}, {"passes": 0}):
+            with self.subTest(**options):
+                traversed.clear()
+                actual = _grid_nearest_squared(fit, contour, traverse, **options)
+                self.assertTrue(_same_bits(actual, expected))
+        # Without passes every point is traversed, 4096 indices at a time.
+        self.assertEqual(traversed, [4096, len(fit) - 4096])
+
+    def test_non_finite_inputs_keep_the_traversal_results(self):
+        # The traversal (not the frozen scan) defines non-finite behaviour:
+        # a NaN query point is pruned everywhere and reports inf.
+        from geometry_error_optimizer import (
+            _bvh_nearest_squared, _prepare_polyline_segments)
+
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        points = fit.copy()
+        points[17] = (np.nan, 4.0)
+        points[18] = (np.inf, 4.0)
+        polyline = contour.copy()
+        polyline[5] = (np.inf, 2.0)
+        for query, line in ((points, contour), (fit, polyline)):
+            # The NaN arithmetic is the point of this test; keep its output quiet.
+            with self.subTest(non_finite_points=query is points), \
+                    np.errstate(invalid="ignore", over="ignore"):
+                prepared = _prepare_polyline_segments(line, leaf_size=64)
+                expected = np.concatenate([
+                    np.sqrt(_bvh_nearest_squared(query[start:start + 512], prepared))
+                    for start in range(0, len(query), 512)])
+                self.assertTrue(_same_bits(_nearest_distances(query, line), expected))
+
+    # The leaf projects p = (1.1, 0) onto s* = (-1000, 0) -> (0.1, 0) at
+    # fl(-1000 + fl(0.1 + 1000)), about 2.3e-14 beyond 0.1, so its value d*
+    # lies below the start/end box bound (1.1 - 0.1)**2 = 1.  The decoy
+    # (1.6, h) -> (0.6, h) has value h*h between the two.  With leaf_size=64
+    # the BVH puts s* and the decoy in different leaves and, for a block of
+    # p alone, visits the decoy's leaf first, so the original boxes prune s*.
+    _OVERSHOOT_POINT = np.array([[1.1, 0.0]])
+    _DECOY_HEIGHT = 1.0 - 1.5e-14
+
+    @staticmethod
+    def _overshoot_polyline(*, tiny):
+        step, rise = (0.01, 0.005) if tiny else (0.15, 1.0)
+        height = GridNearestDistanceTests._DECOY_HEIGHT
+        far_left = [(-1000.0 + step * k, 15.0 + rise * (k % 2))
+                    for k in range(62)]
+        far_right = [(100.0 + step * (k + 1), 15.0 + rise * (k % 2))
+                     for k in range(58)]
+        return np.asarray(
+            far_left
+            + [(-1000.0, 0.0), (0.1, 0.0), (0.1, -5.0), (50.0, -5.0),
+               (50.0, 3.0), (1.6, height), (0.6, height), (0.6, 3.0),
+               (100.0, 10.0)]
+            + far_right, dtype=np.float64)
+
+    def test_overshooting_projection_is_not_pruned_on_either_path(self):
+        import geometry_error_optimizer as module
+
+        point = self._OVERSHOOT_POINT
+        for tiny in (False, True):
+            polyline = self._overshoot_polyline(tiny=tiny)
+            decoy_point = polyline[10:11]   # a vertex of the far-left zigzag
+            expected = _reference_nearest_distances(point, polyline)
+            with self.subTest(tiny_zigzag=tiny):
+                # The original boxes prune the minimiser for this block ...
+                original = _frozen_original_prepare(polyline, leaf_size=64)
+                self.assertFalse(_same_bits(
+                    np.sqrt(module._bvh_nearest_squared(point, original)),
+                    expected))
+                # ... the projection boxes keep it, whatever the block.
+                prepared = module._prepare_polyline_segments(
+                    polyline, leaf_size=64)
+                for block in (point, np.vstack((decoy_point, point)),
+                              np.vstack((point, decoy_point, point))):
+                    self.assertTrue(_same_bits(
+                        np.sqrt(module._bvh_nearest_squared(block, prepared)),
+                        _reference_nearest_distances(block, polyline)))
+                # Direct scan (one point) and traversal-only path (20
+                # copies: 2560 pairs is below the grid's size).
+                copies = np.repeat(point, 20, axis=0)
+                for point_chunk in (1, 512):
+                    self.assertTrue(_same_bits(_nearest_distances(
+                        point, polyline, point_chunk=point_chunk), expected))
+                    with mock.patch.object(
+                            module, "_bvh_nearest_squared",
+                            wraps=module._bvh_nearest_squared) as traversal:
+                        self.assertTrue(_same_bits(
+                            _nearest_distances(copies, polyline,
+                                               point_chunk=point_chunk),
+                            np.repeat(expected, 20)))
+                    self.assertTrue(traversal.called)
+                # Grid path: the wide zigzag lets the grid certify p through
+                # the long segment s*; the tiny one leaves p to the traversal.
+                points = np.vstack((np.repeat(decoy_point, 150, axis=0),
+                                    np.repeat(point, 150, axis=0)))
+                with mock.patch.object(
+                        module, "_bvh_nearest_squared",
+                        wraps=module._bvh_nearest_squared) as traversal:
+                    actual = _nearest_distances(points, polyline)
+                self.assertTrue(_same_bits(
+                    actual, _reference_nearest_distances(points, polyline)))
+                traversed_p = sum(
+                    int(np.count_nonzero(np.all(call.args[0] == point, axis=1)))
+                    for call in traversal.call_args_list)
+                self.assertEqual(traversed_p, 150 if tiny else 0)
+
+    def test_non_finite_and_overflow_range_inputs_keep_the_original_boxes(self):
+        import geometry_error_optimizer as module
+
+        point = self._OVERSHOOT_POINT
+        polyline = self._overshoot_polyline(tiny=False)
+        cases = {
+            "nan_point": (np.vstack((point, [[np.nan, 0.0]])), polyline),
+            "inf_point": (np.vstack((point, [[0.0, -np.inf]])), polyline),
+            "huge_point": (np.vstack((point, [[0.0, 1.0e200]])), polyline),
+            "inf_vertex": (point, np.vstack((polyline, [[np.inf, 15.0]]))),
+            "nan_vertex": (point, np.vstack((polyline, [[np.nan, 15.0]]))),
+        }
+        for name, (points, line) in cases.items():
+            for point_chunk in (1, 512):
+                # The NaN and overflow arithmetic is expected; keep it quiet.
+                with self.subTest(name, point_chunk=point_chunk), \
+                        np.errstate(invalid="ignore", over="ignore"):
+                    original = _frozen_original_prepare(line, leaf_size=64)
+                    expected = np.concatenate([
+                        np.sqrt(module._bvh_nearest_squared(
+                            points[start:start + point_chunk], original))
+                        for start in range(0, len(points), point_chunk)])
+                    actual = _nearest_distances(
+                        points, line, point_chunk=point_chunk)
+                    self.assertTrue(_same_bits(actual, expected))
+                    if name != "nan_vertex":
+                        # The original boxes still prune s* here, so the
+                        # projection boxes cannot have been used.
+                        self.assertFalse(_same_bits(
+                            actual[:1], _reference_nearest_distances(
+                                point, polyline)))
+
+    def test_long_segment_minima_are_evaluated_once_across_passes(self):
+        import geometry_error_optimizer as module
+
+        # A square-wave staircase of 0.5-long segments (cell 1.0), then two
+        # long segments: (100, 0) -> (0, 30) and (0, 30) -> (100, 40).
+        wave = []
+        for x in np.arange(0.0, 100.0):
+            wave += [(x, 0.0), (x + 0.5, 0.0), (x + 0.5, 0.5), (x + 1.0, 0.5)]
+        polyline = np.asarray(wave + [(100.0, 0.0), (0.0, 30.0), (100.0, 40.0)])
+        long_ids = (len(polyline) - 3, len(polyline) - 2)
+        # 197 points on the staircase certify in pass 0; 30 points 2.5 below
+        # the first long segment need the 4.0 cells of pass 1.  Every point's
+        # block touches the long segments' cell boxes in both passes, and no
+        # cell holds more than three points (none is dense).
+        along = np.linspace(1.0, 99.0, 197)
+        stairs = np.column_stack((along, 0.25 + 0.15 * np.sin(along)))
+        t = np.linspace(0.2, 0.8, 30)
+        normal = np.array([-30.0, -100.0]) / math.hypot(30.0, 100.0)
+        below = np.column_stack((100.0 - 100.0 * t, 30.0 * t)) + 2.5 * normal
+        points = np.vstack((stairs, below))
+        starts = polyline[:-1]
+        delta = polyline[1:] - starts
+        original_pairs = module._pair_squared_distances
+        original_query = module._grid_query
+        long_pairs = []
+        query_cells = []
+
+        def counting_pairs(pair_points, pair_starts, pair_delta, denominator):
+            shape = np.broadcast_shapes(np.shape(pair_points)[:-1],
+                                        np.shape(pair_starts)[:-1])
+            flat_starts = np.broadcast_to(pair_starts, shape + (2,)).reshape(-1, 2)
+            flat_delta = np.broadcast_to(pair_delta, shape + (2,)).reshape(-1, 2)
+            for index in long_ids:
+                long_pairs.append(int(np.count_nonzero(
+                    np.all(flat_starts == starts[index], axis=1)
+                    & np.all(flat_delta == delta[index], axis=1))))
+            return original_pairs(pair_points, pair_starts, pair_delta,
+                                  denominator)
+
+        def recording_query(block, *args, **kwargs):
+            query_cells.append(float(args[2]))
+            return original_query(block, *args, **kwargs)
+
+        with mock.patch.object(module, "_pair_squared_distances",
+                               counting_pairs), \
+                mock.patch.object(module, "_grid_query", recording_query):
+            actual = _nearest_distances(points, polyline)
+        self.assertTrue(_same_bits(
+            actual, _reference_nearest_distances(points, polyline)))
+        self.assertGreaterEqual(len(set(query_cells)), 2)
+        # One evaluation per point and long segment, not one per pass.
+        self.assertEqual(sum(long_pairs), len(long_ids) * len(points))
+
+    @staticmethod
+    def _crowded_strip(segment_count):
+        # segment_count tiny segments along 200 unit cells, all in one cell
+        # row, registered on a unit grid.
+        from geometry_error_optimizer import _grid_registration
+
+        x = np.linspace(0.0, 200.0, segment_count + 1)
+        polyline = np.column_stack((x, 0.5 + 0.3 * np.sin(37.0 * x)))
+        starts = polyline[:-1]
+        delta = polyline[1:] - starts
+        denominator = np.sum(delta * delta, axis=1)
+        cell, stride = 1.0, 300
+        origin = np.array([-2.0, -2.0])
+        registration = _grid_registration(
+            starts, polyline[1:], cell, origin, 1.0e-10, stride,
+            max_cells_per_segment=64, max_long_segments=64,
+            pair_budget=10 ** 7)
+        return (polyline, (starts, delta, denominator),
+                (registration, cell, origin, stride))
+
+    @staticmethod
+    def _own_cell_registrations(points, grid):
+        # Registrations in the points' own cells alone: a lower bound on the
+        # candidates their blocks hold.
+        registration, cell, origin, stride = grid
+        cells = np.floor((points - origin) / cell).astype(np.int64)
+        point_keys = np.unique(cells[:, 0] * stride + cells[:, 1])
+        return int(np.count_nonzero(np.isin(registration[0], point_keys)))
+
+    @staticmethod
+    def _traced_peak(function, *args, **kwargs):
+        import tracemalloc
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            result = function(*args, **kwargs)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        return result, peak
+
+    def test_grid_query_rejects_an_over_budget_block_before_allocating(self):
+        from geometry_error_optimizer import _grid_query
+
+        # 120000 tiny segments over 200 unit cells, about 600 per cell.  One
+        # point per cell: no cell is dense, and each block lists about 1800
+        # candidates (under the 4096 cap), while the pair budget is 1000.
+        polyline, segments, grid = self._crowded_strip(120000)
+        points = np.column_stack((np.arange(0.5, 200.0), np.full(200, 0.5)))
+        own_cell_candidates = self._own_cell_registrations(points, grid)
+        self.assertGreater(own_cell_candidates, 100 * len(points))
+        result, peak = self._traced_peak(
+            _grid_query, points, segments, *grid, 1000)
+        self.assertIsNone(result)
+        # Even a boolean array of the candidate total would need more.
+        self.assertLess(peak, own_cell_candidates)
+        # Within the default budget such blocks are evaluated, exactly.
+        self._assert_matches_full_scan(points[::4], polyline)
+
+    def test_dense_cells_beyond_the_dedupe_range_are_decided_by_counts(self):
+        from geometry_error_optimizer import _grid_query
+
+        # 300000 tiny segments over 200 unit cells: about 4500 entries per
+        # block.  Five points per cell make every cell dense.  A segment
+        # fills at most the 9 cells of a block, so a block of more than
+        # 9 * 32 entries holds more than 32 distinct candidates for certain:
+        # it is left to the traversal without any candidate list or
+        # deduplication, whatever the budget.
+        polyline, segments, grid = self._crowded_strip(300000)
+        points = np.column_stack((np.linspace(0.1, 199.9, 1000),
+                                  np.full(1000, 0.5)))
+        own_cell_candidates = self._own_cell_registrations(points, grid)
+        self.assertGreater(own_cell_candidates, 100 * len(points))
+        (values, certified, dense), peak = self._traced_peak(
+            _grid_query, points, segments, *grid, 10 ** 7)
+        self.assertTrue(dense.all())
+        self.assertFalse(certified.any())
+        self.assertTrue(np.all(np.isinf(values)))
+        self.assertLess(peak, own_cell_candidates)
+        # End to end on part of the strip (the crowded-boxes test below
+        # meets such cells on the default path as well).
+        self._assert_matches_full_scan(points[:40], polyline)
+
+    @staticmethod
+    def _crowded_boxes(n_medium=1250, span=7.0, region=22.0):
+        # Just over half of the segments are 0.5 long (a far comb, so the
+        # first cells are 1.0 wide); the others are diagonals whose boxes
+        # span about 8 x 8 cells and overlap about 100-fold.
+        comb_x = 0.123 + 0.5 * np.arange(n_medium + 3)
+        comb = np.column_stack((comb_x, np.full(len(comb_x), 4000.377)))
+        count = n_medium // 2 + 2
+        side = int(np.ceil(np.sqrt(count)))
+        pitch = region / side
+        reach = min(span, 6.95 - pitch)
+        tiles = []
+        for row in range(side):
+            cols = range(side) if row % 2 == 0 else range(side - 1, -1, -1)
+            for col in cols:
+                ax, ay = 0.13 + col * pitch, 0.29 + row * pitch
+                tiles += [(ax, ay), (ax + reach, ay + reach)]
+        return np.vstack((comb, np.asarray(tiles[:n_medium + 1])))
+
+    def test_dense_points_in_crowded_boxes_stay_within_the_traversal_memory(self):
+        from geometry_error_optimizer import _bvh_nearest_squared
+
+        # A dense raster (about five points per unit cell) inside the
+        # crowded boxes: every block holds hundreds of candidates, so the
+        # grid can certify nothing and everything is traversed.  The grid's
+        # own arrays are bounded by its entry allowance and released before
+        # the traversal, so the peak stays close to that of the original
+        # loop (start/end boxes, 512-point blocks).
+        polyline = self._crowded_boxes()
+        steps = np.arange(4.2, 24.8, 0.45)
+        points = np.vstack([
+            np.column_stack((steps if row % 2 == 0 else steps[::-1],
+                             np.full(len(steps), y)))
+            for row, y in enumerate(steps)])
+
+        def original_loop():
+            prepared = _frozen_original_prepare(polyline, leaf_size=64)
+            return np.concatenate([
+                _bvh_nearest_squared(points[start:start + 512], prepared)
+                for start in range(0, len(points), 512)])
+
+        expected = _reference_nearest_distances(points, polyline)
+        original_loop()                                  # warm up
+        _nearest_distances(points, polyline)
+        _, original_peak = self._traced_peak(original_loop)
+        actual, peak = self._traced_peak(_nearest_distances, points, polyline)
+        self.assertTrue(_same_bits(actual, expected))
+        self.assertLess(peak, 2.0 * original_peak)
+
+    def test_up_to_sixteen_points_are_scanned_without_tree_or_grid(self):
+        import geometry_error_optimizer as module
+
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        rng = np.random.default_rng(20261206)
+        scattered = rng.uniform(-3000.0, 3000.0, size=(16, 2))
+        for points in (fit[:1], fit[::400], scattered,
+                       np.vstack((fit[:8], scattered[:8]))):
+            for polyline in (contour, fit):
+                with self.subTest(points=len(points),
+                                  segments=len(polyline) - 1), \
+                        mock.patch.object(
+                            module, "_prepare_polyline_segments",
+                            wraps=module._prepare_polyline_segments) as prepare, \
+                        mock.patch.object(
+                            module, "_grid_nearest_squared",
+                            wraps=module._grid_nearest_squared) as grid:
+                    actual = _nearest_distances(points, polyline)
+                    self.assertTrue(_same_bits(
+                        actual, _reference_nearest_distances(points, polyline)))
+                    prepare.assert_not_called()
+                    grid.assert_not_called()
+
+    def test_points_beyond_every_certificate_radius_skip_the_grid(self):
+        import geometry_error_optimizer as module
+
+        fit = self._dense_fit(count=6000)
+        # Points 0.3 apart, thousands of cells away from the polyline's box:
+        # no pass can certify them, so no registration is built.  Seventeen
+        # of them alone, and 300 of them beside 20 points the grid could
+        # certify, whose registration would not pay: the traversal's tree
+        # is needed anyway.
+        far = np.column_stack((3000.0 + 0.3 * np.arange(300),
+                               np.full(300, 3000.0)))
+        near = fit[::300][:20] + 0.01
+        for points in (far[:17], np.vstack((near, far))):
+            with self.subTest(points=len(points)), \
+                    mock.patch.object(
+                        module, "_prepare_polyline_segments",
+                        wraps=module._prepare_polyline_segments) as prepare, \
+                    mock.patch.object(
+                        module, "_grid_registration",
+                        wraps=module._grid_registration) as registration:
+                actual = _nearest_distances(points, fit)
+                self.assertTrue(_same_bits(
+                    actual, _reference_nearest_distances(points, fit)))
+                registration.assert_not_called()
+                self.assertEqual(prepare.call_count, 1)
+
+    def test_polyline_beyond_the_pair_budget_skips_the_grid_before_cell_arrays(self):
+        import geometry_error_optimizer as module
+
+        theta = np.linspace(0.0, 2.0 * np.pi, 20001)
+        polyline = np.column_stack((300.0 + 1000.0 * np.cos(theta),
+                                    260.0 + 1000.0 * np.sin(theta)))
+        points = polyline[:-1:50] + 0.05
+        prepared = module._prepare_polyline_segments(polyline, leaf_size=64)
+        exact = module._bvh_nearest_squared(points, prepared)
+        self.assertTrue(_same_bits(
+            np.sqrt(exact), _reference_nearest_distances(points, polyline)))
+        traversed = []
+
+        def traverse(indices):
+            traversed.append(len(indices))
+            return exact[indices]
+
+        # 20000 short segments cannot fit a budget of 10000 entries: the
+        # grid gives up before computing anything per segment.
+        with mock.patch.object(module, "_grid_registration",
+                               wraps=module._grid_registration) as registration:
+            actual, peak = self._traced_peak(
+                module._grid_nearest_squared, points, polyline, traverse,
+                pair_budget=10000)
+        registration.assert_not_called()
+        self.assertEqual(traversed, [len(points)])
+        self.assertTrue(_same_bits(actual, exact))
+        # Not even one float per segment was allocated.
+        self.assertLess(peak, 8 * (len(polyline) - 1))
+
+    def test_registrations_share_one_allowance_across_passes(self):
+        import geometry_error_optimizer as module
+
+        # 200 points 0.2 above the comb of _crowded_boxes (a smaller one).
+        # The first pass would register every diagonal in about 64 cells,
+        # far beyond 8 entries per point plus 4 per segment, so it is
+        # refused before any entry exists; the second pass's 4-unit cells
+        # fit and certify every point.
+        polyline = self._crowded_boxes(n_medium=600, span=7.0, region=14.0)
+        points = np.column_stack((0.123 + 0.5 * np.arange(200) + 0.25,
+                                  np.full(200, 4000.577)))
+        segment_count = len(polyline) - 1
+        allowance = 8 * len(points) + 4 * segment_count
+        budgets, sizes = [], []
+        original = module._grid_registration
+
+        def recording(*args, **kwargs):
+            budgets.append(kwargs["pair_budget"])
+            result = original(*args, **kwargs)
+            sizes.append(None if result is None else len(result[0]))
+            return result
+
+        with mock.patch.object(module, "_grid_registration", recording), \
+                mock.patch.object(
+                    module, "_prepare_polyline_segments",
+                    wraps=module._prepare_polyline_segments) as prepare:
+            actual = _nearest_distances(points, polyline)
+        self.assertTrue(_same_bits(
+            actual, _reference_nearest_distances(points, polyline)))
+        self.assertIsNone(sizes[0])
+        self.assertGreaterEqual(len(sizes), 2)
+        self.assertLessEqual(max(budgets), allowance)
+        self.assertLessEqual(sum(size or 0 for size in sizes), allowance)
+        prepare.assert_not_called()
+
+    def test_a_few_points_left_open_are_scanned_directly(self):
+        import geometry_error_optimizer as module
+
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        # Five points about ten units inside the disc: beyond the first
+        # pass's certificates, within reach of later ones.  Every other
+        # point certifies in the first pass; five open points cost less as
+        # a direct scan than another registration or the tree.
+        angles = 1.1 * np.arange(5)
+        inside = np.column_stack((300.0 + 100.0 * np.cos(angles),
+                                  260.0 + 100.0 * np.sin(angles)))
+        points = np.vstack((fit, inside))
+        with mock.patch.object(
+                module, "_grid_registration",
+                wraps=module._grid_registration) as registration, \
+                mock.patch.object(
+                    module, "_direct_nearest_squared",
+                    wraps=module._direct_nearest_squared) as direct, \
+                mock.patch.object(
+                    module, "_prepare_polyline_segments",
+                    wraps=module._prepare_polyline_segments) as prepare:
+            actual = _nearest_distances(points, contour)
+        self.assertTrue(_same_bits(
+            actual, _reference_nearest_distances(points, contour)))
+        self.assertEqual(registration.call_count, 1)
+        self.assertEqual([len(call.args[0]) for call in direct.call_args_list],
+                         [len(inside)])
+        prepare.assert_not_called()
+
+    def test_uncertified_points_reach_the_traversal_in_full_pieces(self):
+        import geometry_error_optimizer as module
+
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        # Every third point is moved beyond every certificate radius, so the
+        # uncertified indices are scattered over the whole range.
+        points = fit.copy()
+        points[::3] *= 3.0
+        expected = _reference_nearest_distances(points, contour)
+        prepared = module._prepare_polyline_segments(contour, leaf_size=64)
+        pieces = []
+
+        def traverse(indices):
+            pieces.append(np.array(indices))
+            return module._bvh_nearest_squared(points[indices], prepared)
+
+        best = module._grid_nearest_squared(points, contour, traverse,
+                                            traverse_chunk=512)
+        self.assertTrue(_same_bits(np.sqrt(best), expected))
+        # Full pieces but the last, in index order, every far point once.
+        self.assertTrue(all(len(piece) == 512 for piece in pieces[:-1]))
+        self.assertLessEqual(len(pieces[-1]), 512)
+        handed = np.concatenate(pieces)
+        self.assertTrue(np.all(np.diff(handed) > 0))
+        self.assertTrue(np.all(np.isin(np.arange(0, len(points), 3), handed)))
+        # Through _nearest_distances the pieces are whole point_chunk
+        # blocks, so every traversal block but the last is full.
+        with mock.patch.object(module, "_bvh_nearest_squared",
+                               wraps=module._bvh_nearest_squared) as traversal:
+            actual = _nearest_distances(points, contour, point_chunk=300)
+        self.assertTrue(_same_bits(actual, expected))
+        blocks = [len(call.args[0]) for call in traversal.call_args_list]
+        self.assertEqual(sum(blocks), len(handed))
+        self.assertTrue(all(size == 300 for size in blocks[:-1]))
+
+    def test_numpy_integer_point_chunk_keeps_the_original_loop(self):
+        import geometry_error_optimizer as module
+
+        theta = np.linspace(0.0, 2.0 * np.pi, 2001)
+        polyline = np.column_stack((300.0 + 100.0 * np.cos(theta),
+                                    260.0 + 100.0 * np.sin(theta)))
+        points = polyline[:-1].copy()
+        expected = _reference_nearest_distances(points, polyline)
+        for point_chunk in (np.int64(512), np.int32(7), np.uint16(300)):
+            with self.subTest(point_chunk=repr(point_chunk)), \
+                    mock.patch.object(module, "_grid_nearest_squared") as grid:
+                actual = _nearest_distances(points, polyline,
+                                            point_chunk=point_chunk)
+                grid.assert_not_called()
+                self.assertTrue(_same_bits(actual, expected))
+        # The loop's slicing arithmetic is the original's: np.uint8 wraps at
+        # 256 and then cannot hold the next start, as before, even though
+        # the grid could certify every point.
+        with np.errstate(over="ignore"), self.assertRaises(OverflowError):
+            _nearest_distances(points, polyline, point_chunk=np.uint8(3))
+
+    def test_float_point_chunk_fails_even_when_the_grid_certifies_everything(self):
+        from geometry_error_optimizer import _grid_nearest_squared
+
+        theta = np.linspace(0.0, 2.0 * np.pi, 2001)
+        polyline = np.column_stack((300.0 + 100.0 * np.cos(theta),
+                                    260.0 + 100.0 * np.sin(theta)))
+        points = polyline[:-1].copy()
+        traversed = []
+
+        def traverse(indices):
+            traversed.append(len(indices))
+            return np.full(len(indices), np.nan)
+
+        certified = _grid_nearest_squared(points, polyline, traverse)
+        self.assertEqual(traversed, [])
+        self.assertTrue(_same_bits(
+            np.sqrt(certified), _reference_nearest_distances(points, polyline)))
+        for point_chunk in (512.0, np.float64(512.0)):
+            with self.subTest(point_chunk=point_chunk):
+                with self.assertRaises(TypeError):
+                    _nearest_distances(points, polyline, point_chunk=point_chunk)
+
+    def test_segment_chunk_is_converted_twice_on_every_path(self):
+        # The original converts segment_chunk twice, to validate it and for
+        # its tree, before any distance work, so a value that warns on
+        # conversion (a one-element array, say) warned twice.  The direct
+        # scan and the grid build no tree; both conversions still happen.
+        class Chunk:
+            conversions = 0
+
+            def __int__(self):
+                self.conversions += 1
+                return 64
+
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        cases = {
+            "direct scan": (fit[:5], contour),
+            "original loop": (contour[:40], contour[:30]),
+            "grid": (fit, contour),
+            "grid and traversal": (np.vstack((fit, 3.0 * fit[:300])), contour),
+        }
+        for name, (points, polyline) in cases.items():
+            with self.subTest(path=name):
+                chunk = Chunk()
+                actual = _nearest_distances(points, polyline,
+                                            segment_chunk=chunk)
+                self.assertEqual(chunk.conversions, 2)
+                self.assertTrue(_same_bits(
+                    actual, _reference_nearest_distances(points, polyline)))
+
+    def test_median_helper_matches_numpy_median(self):
+        # The cell size, and with it every gate decided from cell counts,
+        # depends on these medians.
+        from geometry_error_optimizer import _median
+
+        rng = np.random.default_rng(7)
+        for size in (1, 2, 3, 10, 11, 1000, 1001):
+            values = rng.random(size) * 10.0
+            with self.subTest(size=size):
+                self.assertEqual(_median(values), float(np.median(values)))
+
+    @staticmethod
+    def _tree_polylines():
+        rng = np.random.default_rng(20261206)
+        theta = np.linspace(0.0, 2.0 * np.pi, 40001)
+        yield "walk", np.cumsum(rng.normal(size=(3001, 2)), axis=0)
+        yield "repeated vertices", np.repeat(
+            np.cumsum(rng.normal(size=(801, 2)), axis=0), 3, axis=0)
+        yield "integer grid", np.round(rng.uniform(0.0, 30.0, size=(2001, 2)))
+        yield "subnormal", rng.integers(-50, 50, size=(1001, 2)) * 5.0e-324
+        yield "large", rng.uniform(-1.0e150, 1.0e150, size=(1001, 2))
+        yield "signed zeros", np.where(rng.random((801, 2)) < 0.5, -0.0, 0.0)
+        # Over 32768 segments: the top nodes take centres one axis at a time.
+        yield "ring", 500.0 * np.column_stack((np.cos(theta), np.sin(theta)))
+
+    @staticmethod
+    def _traced_sizes(function, *args, **kwargs):
+        import tracemalloc
+
+        tracemalloc.start()
+        try:
+            result = function(*args, **kwargs)
+            kept, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return result, kept, peak
+
+    def test_in_place_tree_matches_the_recursive_build(self):
+        import geometry_error_optimizer as module
+
+        # Ties, repeats, zero-length segments, subnormal and huge values:
+        # the in-place build (the fast path's) and the recursive one give
+        # the frozen original's tree over projection boxes, node for node.
+        for name, polyline in self._tree_polylines():
+            low, high, centres = _frozen_projection_boxes(polyline)
+            indices = np.arange(len(polyline) - 1, dtype=np.intp)
+            for leaf_size in (1, 3, 64):
+                if leaf_size < 64 and len(polyline) > 5000:
+                    continue
+                with self.subTest(polyline=name, leaf_size=leaf_size):
+                    frozen = _tree_rows(_frozen_original_build(
+                        low, high, centres, indices, leaf_size))
+                    recursive = module._prepare_polyline_segments(
+                        polyline, leaf_size=leaf_size)
+                    lean = module._prepare_polyline_segments(
+                        polyline, leaf_size=leaf_size, lean=True)
+                    self.assertEqual(_tree_rows(recursive[3]), frozen)
+                    self.assertEqual(_tree_rows(lean[3]), frozen)
+                    for one, other in zip(recursive[:3], lean[:3]):
+                        self.assertEqual((one.dtype, one.shape, one.tobytes()),
+                                         (other.dtype, other.shape,
+                                          other.tobytes()))
+
+    def test_tree_builds_release_their_temporaries(self):
+        import tracemalloc
+
+        import geometry_error_optimizer as module
+
+        theta = np.linspace(0.0, 2.0 * np.pi, 100001)
+        polyline = 5000.0 * np.column_stack((np.cos(theta), np.sin(theta)))
+        segment_count = len(polyline) - 1
+        # In place, the build needs little more than the finished tree
+        # (the recursive build needs over twice as much).
+        lean, kept, peak = self._traced_sizes(
+            module._prepare_polyline_segments, polyline, leaf_size=64,
+            lean=True)
+        self.assertLess(peak, 1.25 * kept)
+        # The recursive build starts once the projection boxes are widened
+        # in place: delta, denominator, both boxes, the centres and the
+        # indices (80 bytes per segment), not the reached ends as well.
+        entry = []
+        original = module._build_segment_bvh
+
+        def recording(*args):
+            if not entry:
+                entry.append(tracemalloc.get_traced_memory()[0])
+            return original(*args)
+
+        with mock.patch.object(module, "_build_segment_bvh", recording):
+            recursive, _, _ = self._traced_sizes(
+                module._prepare_polyline_segments, polyline, leaf_size=64)
+        self.assertLess(entry[0], 84 * segment_count)
+        self.assertEqual(_tree_rows(recursive[3]), _tree_rows(lean[3]))
+
+    @staticmethod
+    def _registration_polyline():
+        # Short wiggles (cell 0.5) and three long segments (the last wiggle
+        # vertex to (60, 0), on to (0, 0), and on to (30, 60)).
+        x = np.linspace(0.0, 60.0, 1500)
+        wiggle = np.column_stack((x, 30.0 + 2.0 * np.sin(0.7 * x)))
+        return np.vstack((wiggle, [[60.0, 0.0], [0.0, 0.0], [30.0, 60.0]]))
+
+    def _assert_same_registration(self, actual, expected):
+        self.assertEqual(actual is None, expected is None)
+        if expected is None:
+            return
+        key, segment, long_index, long_low, long_high = actual
+        self.assertEqual(key.dtype, np.int64)
+        self.assertEqual(segment.dtype, np.int32)
+        self.assertTrue(np.array_equal(key, expected[0]))
+        self.assertTrue(np.array_equal(segment, expected[1]))
+        self.assertTrue(np.array_equal(long_index, expected[2]))
+        self.assertTrue(np.array_equal(long_low, expected[3]))
+        self.assertTrue(np.array_equal(long_high, expected[4]))
+        self.assertEqual((long_low.dtype, long_high.dtype),
+                         (np.dtype(np.int64), np.dtype(np.int64)))
+
+    def test_registration_matches_a_direct_listing(self):
+        from geometry_error_optimizer import _grid_registration
+
+        polyline = self._registration_polyline()
+        starts, ends = polyline[:-1], polyline[1:]
+        cell, margin = 0.5, 1.0e-9
+        options = {"max_cells_per_segment": 64, "max_long_segments": 64,
+                   "pair_budget": 10 ** 6}
+        origin = polyline.min(axis=0) - 2.0 * cell
+        stride = int(math.floor((polyline.max(axis=0)[1] - origin[1]) / cell)) + 8
+        expected = _direct_registration(starts, ends, cell, origin, margin,
+                                        stride, **options)
+        self.assertEqual(len(expected[2]), 3)
+        # Packed keys, slices down to a few segments and entries, and keys
+        # below zero (the unpacked path) list the same registration.
+        for name, (base, slices) in {
+                "packed": (origin, {}),
+                "small slices": (origin, {"segment_slice": 7,
+                                          "entry_slice": 5}),
+                "negative keys": (origin + 40.0, {}),
+        }.items():
+            with self.subTest(case=name):
+                self._assert_same_registration(
+                    _grid_registration(starts, ends, cell, base, margin,
+                                       stride, **options, **slices),
+                    _direct_registration(starts, ends, cell, base, margin,
+                                         stride, **options))
+        # A later pass keeps the first pass's long set with 4x larger cells.
+        with self.subTest(case="later pass"):
+            self._assert_same_registration(
+                _grid_registration(starts, ends, 4.0 * cell, origin, margin,
+                                   stride, long_index=expected[2],
+                                   **options),
+                _direct_registration(starts, ends, 4.0 * cell, origin, margin,
+                                     stride, long_index=expected[2],
+                                     **options))
+        # One entry over the budget, one long segment over the limit.
+        for name, change in (("budget", {"pair_budget": len(expected[0]) - 1}),
+                             ("long limit", {"max_long_segments": 2})):
+            with self.subTest(case=name):
+                limited = dict(options, **change)
+                self.assertIsNone(_grid_registration(
+                    starts, ends, cell, origin, margin, stride, **limited))
+                self.assertIsNone(_direct_registration(
+                    starts, ends, cell, origin, margin, stride, **limited))
+        with self.subTest(case="exact budget"):
+            limited = dict(options, pair_budget=len(expected[0]))
+            self._assert_same_registration(
+                _grid_registration(starts, ends, cell, origin, margin,
+                                   stride, **limited, entry_slice=64),
+                expected)
+
+    def test_certified_points_keep_no_array_beside_the_output(self):
+        import geometry_error_optimizer as module
+
+        # 1.5 million points 0.3 outside a ring of 2000 segments: the first
+        # pass certifies all of them, and the call holds its output plus
+        # one chunk's query arrays, no array per point beside the output.
+        theta = np.linspace(0.0, 2.0 * np.pi, 2001)
+        polyline = np.column_stack((300.0 + 1000.0 * np.cos(theta),
+                                    260.0 + 1000.0 * np.sin(theta)))
+        t = np.linspace(0.0, 2.0 * np.pi, 1500000, endpoint=False)
+        points = np.column_stack((300.0 + 1000.3 * np.cos(t),
+                                  260.0 + 1000.3 * np.sin(t)))
+        _nearest_distances(points[:5000], polyline)      # first-call costs
+        with mock.patch.object(module, "_prepare_polyline_segments") as prepare:
+            actual, peak = self._traced_peak(_nearest_distances, points,
+                                             polyline)
+        prepare.assert_not_called()
+        self.assertLess(peak, 8 * len(points) + 2.5 * 2 ** 20)
+        sample = slice(None, None, 997)
+        self.assertTrue(_same_bits(actual[sample], _reference_nearest_distances(
+            points[sample], polyline)))
+
+    def test_traversal_after_certificates_stays_within_the_original_memory(self):
+        import geometry_error_optimizer as module
+
+        # 400000 points certified next to a ring of 100000 segments, and 17
+        # far points that need the traversal's tree while the certified
+        # values are held.  The original loop holds its tree, its output and
+        # one block's temporaries (about 2 MiB); here the certified values
+        # take the output's place and the tree is built in place.
+        theta = np.linspace(0.0, 2.0 * np.pi, 100001)
+        polyline = np.column_stack((300.0 + 1000.0 * np.cos(theta),
+                                    260.0 + 1000.0 * np.sin(theta)))
+        t = np.linspace(0.0, 2.0 * np.pi, 400000, endpoint=False)
+        near = np.column_stack((300.0 + 1000.02 * np.cos(t),
+                                260.0 + 1000.02 * np.sin(t)))
+        far = np.column_stack((np.full(17, 9000.0), np.arange(17.0)))
+        points = np.vstack((near, far))
+        _, tree_size, _ = self._traced_sizes(
+            module._prepare_polyline_segments, polyline, leaf_size=64,
+            lean=True)
+        _nearest_distances(points[:5000], polyline)      # first-call costs
+        traversed = []
+        original = module._bvh_nearest_squared
+
+        def counting(block, prepared):
+            traversed.append(len(block))
+            return original(block, prepared)
+
+        with mock.patch.object(module, "_bvh_nearest_squared", counting):
+            actual, peak = self._traced_peak(_nearest_distances, points,
+                                             polyline)
+        self.assertGreaterEqual(sum(traversed), len(far))
+        self.assertLess(sum(traversed), 0.01 * len(points))
+        self.assertLess(peak, 8 * len(points) + tree_size + 3 * 2 ** 20)
+        sample = np.r_[0:len(near):1999, len(near):len(points)]
+        self.assertTrue(_same_bits(actual[sample], _reference_nearest_distances(
+            points[sample], polyline)))
+
+    def test_points_no_pass_certifies_are_traversed_without_their_grid_values(self):
+        import geometry_error_optimizer as module
+
+        # Reachable points that no pass certifies: the grid's values are
+        # dropped and the traversal runs as the original loop does (tree
+        # first, then the output).  A dense cluster six first-pass cells
+        # outside a ring is decided in the first pass; a spread lattice
+        # beside a straight line (16 interleaved unit lattices, one point per
+        # cell in any chunk, 2.5 to 15 cells away) is left uncertified by
+        # the first pass and dropped by the second.
+        theta = np.linspace(0.0, 2.0 * np.pi, 2001)
+        ring = 1000.0 * np.column_stack((np.cos(theta), np.sin(theta)))
+        cell = 2.0 * float(np.median(np.hypot(*np.diff(ring, axis=0).T)))
+        cluster = np.column_stack((np.full(300000, 1000.0 + 6.0 * cell),
+                                   np.linspace(0.0, 0.25 * cell, 300000)))
+        x = 0.5 * np.arange(4001)
+        line = np.column_stack((x, np.zeros_like(x)))
+        unit = np.stack(np.meshgrid(np.arange(0.0, 2000.0), np.arange(2.5, 14.5),
+                                    indexing="ij"), axis=-1).reshape(-1, 2)
+        lattice = np.vstack([unit + (0.25 * i, 0.25 * j)
+                             for i in range(4) for j in range(4)])
+        for name, points, polyline in (("dense cluster", cluster, ring),
+                                       ("spread lattice", lattice, line)):
+            with self.subTest(case=name):
+                _, tree_size, _ = self._traced_sizes(
+                    module._prepare_polyline_segments, polyline, leaf_size=64,
+                    lean=True)
+                _nearest_distances(points[:5000], polyline)  # first-call costs
+                traversed = []
+                original = module._bvh_nearest_squared
+
+                def counting(block, prepared):
+                    traversed.append(len(block))
+                    return original(block, prepared)
+
+                with mock.patch.object(module, "_bvh_nearest_squared",
+                                       counting), \
+                        mock.patch.object(
+                            module, "_grid_registration",
+                            wraps=module._grid_registration) as registration:
+                    actual, peak = self._traced_peak(_nearest_distances,
+                                                     points, polyline)
+                self.assertGreaterEqual(registration.call_count, 1)
+                self.assertEqual(sum(traversed), len(points))
+                self.assertLess(peak, 8 * len(points) + tree_size + 3 * 2 ** 20)
+                sample = slice(None, None, 4999)
+                self.assertTrue(_same_bits(
+                    actual[sample],
+                    _reference_nearest_distances(points[sample], polyline)))
+
+    def test_distance_calls_leave_no_reference_cycles(self):
+        import gc
+
+        # Garbage in reference cycles (a traversal block's arrays, say)
+        # would stay allocated until the collector runs.
+        contour = self._pixel_contour()
+        fit = self._dense_fit(count=6000)
+        cases = {
+            "direct scan": (fit[:5], contour, {}),
+            "original loop": (contour[:40], contour[:30], {}),
+            "numpy integer chunk": (fit, contour, {"point_chunk": np.int64(512)}),
+            "grid": (fit, contour, {}),
+            "grid and traversal": (np.vstack((fit, 3.0 * fit[:300])), contour, {}),
+        }
+        for name, (points, polyline, options) in cases.items():
+            with self.subTest(path=name):
+                gc.collect()
+                enabled = gc.isenabled()
+                gc.disable()
+                try:
+                    actual = _nearest_distances(points, polyline, **options)
+                    found = gc.collect()
+                finally:
+                    if enabled:
+                        gc.enable()
+                self.assertEqual(found, 0)
+                self.assertTrue(_same_bits(
+                    actual, _reference_nearest_distances(points, polyline)))
 
 
 class GeometryErrorOptimizerTests(unittest.TestCase):
