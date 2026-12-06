@@ -8,10 +8,10 @@ existing levels never reach this module.
 
 This file holds the stage's constants, its native mapping, the
 document-level applicability checks, the decision interface generators are
-judged by, the guarded transaction engine, the report and the
-snapshot/restore contract.  ``DEFAULT_GENERATORS`` is empty, so a
-``regular`` conversion records ``no_candidates`` and leaves the SVG bytes
-unchanged.
+judged by, the evidence engine, the C1 rect-family generator, the guarded
+transaction engine, the report and the snapshot/restore contract.
+``DEFAULT_GENERATORS`` stays empty for direct callers; the ``regular`` level
+of vector_cleanroom passes ``(RectFamilyGenerator,)``.
 
 Transactions (PLAN 2.6): each generator sub-change edits one element, or the
 elements of one seam class; the sub-changes of an element are merged into one
@@ -83,10 +83,12 @@ CREDIBLE_MAXIMUM_RMS_RESIDUAL = 12
 INK_INK_BINS = "undecidable"
 INK_INK_BAND_MAD_MAXIMUM = 6
 
-# Evidence engine: profile and statistics.
+# Evidence engine: profile and statistics.  C1 calibration moved the window
+# from PLAN 2.4's 4 bins to 5 (inside its allowed 3-6), the only constant
+# it moved; the matrix and its margins are recorded in the C1 report.
 OUTLINE_SAMPLE_STEP_PX = 0.25
 PROFILE_BIN_PX = 1.0
-MOVING_MEAN_WINDOW_BINS = 4
+MOVING_MEAN_WINDOW_BINS = 5
 MOVING_MEAN_MINIMUM_VALID_BINS = 3
 MAD_TO_SIGMA = 1.4826
 GAUSSIAN_10_90_RISE_PER_SIGMA = 2.563
@@ -107,8 +109,11 @@ VERDICT_UNDECIDABLE = "undecidable"
 REASON_INSUFFICIENT_EDGE_EVIDENCE = "insufficient_edge_evidence"
 REASON_SYSTEMATIC_DEVIATION = "systematic_deviation"
 REASON_DEVIATION_NOT_SYSTEMATIC = "deviation_not_systematic"
-# Policy flag tied to the user's reading of the guidance (U2).
-PROTECT_SUBTAU_SYSTEMATIC = False
+# Policy flag tied to the user's reading of the guidance (U2).  True: an
+# ACCEPT also needs no same-sign run of SYSTEMATIC_RUN_BINS bins whose
+# moving mean exceeds TAU_NOISE_FACTOR * sigma + SUBTAU_SYSTEMATIC_MARGIN_PX,
+# so a systematic deviation below tau keeps the drawn shape.
+PROTECT_SUBTAU_SYSTEMATIC = True
 SUBTAU_SYSTEMATIC_MARGIN_PX = 0.1
 
 # Parameter snapping after ACCEPT.
@@ -186,7 +191,9 @@ NOT_APPLICABLE_SOURCE_PIXEL_BUDGET = "source_pixel_budget_exceeded"
 NOT_APPLICABLE_SOURCE_NOT_OPAQUE = "source_not_opaque"
 NOT_APPLICABLE_PAPER_NOT_CONFIDENT = "paper_not_confident"
 
-# No generators in C0: the framework is measurable before any shape changes.
+# No generators by default: the framework is measurable on its own, and the
+# caller names the generators of its level (vector_cleanroom: C1's
+# RectFamilyGenerator at ``regular``).
 DEFAULT_GENERATORS = ()
 
 SHAPE_TAGS = frozenset({
@@ -273,6 +280,7 @@ def tolerance_policy():
         "seam_grid_px": SEAM_GRID_PX,
         "calibration_ranges": {
             key: list(value) for key, value in CALIBRATION_RANGES.items()},
+        "engine": engine_policy(),
     }
 
 
@@ -697,6 +705,28 @@ class Document:
         self.source_rgba = source_rgba
         self.reference_rgba = reference_rgba
         self.paper = paper
+        self._source_mask_cache = None
+
+    def check_stop(self):
+        """Raise when the stage's safety stop is reached; the engine binds it.
+
+        A generator calls this between elements, so a long proposal stops
+        with ``budget_exhausted`` like the screening does.
+        """
+
+    def source_masks(self):
+        """``(foreground, background)`` of the source scene, computed once.
+
+        These are ``source_scene_guard._source_masks`` of the source and the
+        processed reference, as the evidence engine's colour model uses them.
+        """
+        if self._source_mask_cache is None:
+            from source_scene_guard import _source_masks
+
+            foreground, background, _evidence, _paper = _source_masks(
+                self.source_rgba, self.reference_rgba)
+            self._source_mask_cache = (foreground, background)
+        return self._source_mask_cache
 
     def ancestors(self, key):
         """Ancestors of one element, root first."""
@@ -821,6 +851,1916 @@ def _document_applicability(svg_bytes, source_png, reference_png,
         "evidence": evidence,
         "rgb": [float(value) for value in paper],
     }
+
+
+# --------------------------------------------------------------------------
+# Evidence engine (PLAN 2.3-2.5): source edge points, the displacement
+# profile against one candidate outline, and the rect-family candidates
+# (sharp rectangle, equal-radius rounded rectangle, stadium) it judges.
+# Everything here is in native source pixels; user units enter only through
+# the document's native mapping.
+# --------------------------------------------------------------------------
+
+INK_INK_POLICIES = ("undecidable", "model")
+# Band class of one part of the perimeter (PLAN 2.4 step 2).
+BAND_UNKNOWN, BAND_PAPER, BAND_INK, BAND_MIXED = 0, 1, 2, 3
+BAND_CLASS_NAMES = ("unknown", "paper", "ink", "mixed")
+# The computation window adds this margin to the ROI: the core erosion
+# (2 px), the inside box mean (5 px) and one pixel, so every local operator
+# is exact inside the ROI.
+EVIDENCE_WINDOW_MARGIN_PX = 8
+# Edge points farther than the band's inner edge from the traced outline
+# belong to some other edge.
+EDGE_POINT_TRACE_DISTANCE_PX = OUTSIDE_BAND_PX[0]
+# A traced bin's band class pools its own band pixels and its neighbours'.
+BAND_CLASS_NEIGHBOUR_BINS = 1
+# Edge spread w: an 8-pixel coverage line across an edge within 10 degrees
+# of a pixel axis is fitted by a pixel-integrated, Gaussian-blurred step;
+# w is the standard deviation of that line spread (blur and pixel
+# aperture), so a crisp box-filtered edge gives sqrt(1/12) = 0.289 px.
+SPREAD_PROFILE_PIXELS = 8
+SPREAD_PROFILE_END_MARGIN = 0.1
+SPREAD_MAXIMUM_STEP_RISE = 0.1
+SPREAD_MAXIMUM_TILT_DEGREES = 10.0
+SPREAD_BLUR_STEP_PX = 0.025
+SPREAD_BLUR_MAXIMUM_PX = 1.5
+SPREAD_MAXIMUM_SAMPLES = 2000
+# Rect-family fit: Huber-weighted Gauss-Newton on the signed distance.
+RECT_FAMILY_KINDS = ("rect", "round_rect", "stadium")
+FIT_MINIMUM_POINTS = 16
+FIT_MAXIMUM_ITERATIONS = 40
+FIT_HUBER_K = 1.345
+FIT_MINIMUM_SCALE_PX = 0.02
+# An equal-radius rounded rectangle is its own candidate only when its
+# radius is at least this far from both degenerate ends (a sharp rectangle,
+# a stadium): source_gradient_primitive._roundrect's radius range with one
+# native pixel.
+ROUND_RECT_RADIUS_MARGIN_PX = 1.0
+# C1 eligibility prefilter: the traced outline lies within this distance of
+# the fitted candidate, so evidence missing where the candidates differ
+# (a corner whose band is mixed) never lets a far candidate through.
+PREFILTER_TRACED_DISTANCE_PX = 1.5
+REASON_INSUFFICIENT_EDGE_POINTS = "insufficient_edge_points"
+REASON_FIT_DEGENERATE = "rect_family_fit_degenerate"
+REASON_RADIUS_AMBIGUOUS = "round_rect_radius_ambiguous"
+REASON_PREFILTER = "traced_outline_far_from_candidate"
+REASON_ROUNDING_NOT_ACCEPTED = "rounded_fit_not_accepted"
+
+
+def engine_policy():
+    """Return the evidence engine's implementation constants for the report."""
+    return {
+        "ink_ink_policies": list(INK_INK_POLICIES),
+        "evidence_window_margin_px": EVIDENCE_WINDOW_MARGIN_PX,
+        "edge_point_trace_distance_px": EDGE_POINT_TRACE_DISTANCE_PX,
+        "band_class_neighbour_bins": BAND_CLASS_NEIGHBOUR_BINS,
+        "spread": {
+            "profile_pixels": SPREAD_PROFILE_PIXELS,
+            "profile_end_margin": SPREAD_PROFILE_END_MARGIN,
+            "maximum_step_rise": SPREAD_MAXIMUM_STEP_RISE,
+            "maximum_tilt_degrees": SPREAD_MAXIMUM_TILT_DEGREES,
+            "blur_step_px": SPREAD_BLUR_STEP_PX,
+            "blur_maximum_px": SPREAD_BLUR_MAXIMUM_PX,
+            "maximum_samples": SPREAD_MAXIMUM_SAMPLES,
+        },
+        "fit": {
+            "kinds": list(RECT_FAMILY_KINDS),
+            "minimum_points": FIT_MINIMUM_POINTS,
+            "maximum_iterations": FIT_MAXIMUM_ITERATIONS,
+            "huber_k": FIT_HUBER_K,
+            "minimum_scale_px": FIT_MINIMUM_SCALE_PX,
+            "round_rect_radius_margin_px": ROUND_RECT_RADIUS_MARGIN_PX,
+        },
+        "prefilter_traced_distance_px": PREFILTER_TRACED_DISTANCE_PX,
+    }
+
+
+@dataclasses.dataclass(frozen=True)
+class EdgeEvidence:
+    """Source edge evidence of one element (PLAN 2.4 steps 1-4), native px.
+
+    ``points`` are the sub-pixel edge points, ``classes`` the band class of
+    each point's part of the perimeter, ``spreads`` the measured Gaussian
+    edge spread at each point (NaN where none was measured), ``traced`` the
+    traced outline as closed polylines and ``roi`` the native integer ROI.
+    """
+
+    key: int
+    roi: typing.Tuple[int, int, int, int]
+    window: typing.Tuple[int, int, int, int]
+    traced: tuple
+    points: object
+    classes: object
+    spreads: object
+    ink_ink: str
+    summary: typing.Mapping[str, object]
+
+
+def _erf(values):
+    """Vectorized error function (Abramowitz-Stegun 7.1.26, error < 1.5e-7)."""
+    import numpy as np
+
+    x = np.asarray(values, dtype=np.float64)
+    sign = np.sign(x)
+    x = np.abs(x)
+    t = 1.0 / (1.0 + 0.3275911 * x)
+    poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+             - 0.284496736) * t + 0.254829592) * t
+    return sign * (1.0 - poly * np.exp(-x * x))
+
+
+def _integrated_step(edge, blur, samples):
+    """Coverage of pixels ``0 .. samples - 1`` across one blurred step.
+
+    The step is 1 before ``edge`` and 0 after it, blurred by a Gaussian of
+    standard deviation ``blur`` and integrated over each unit pixel.  The
+    arguments broadcast; the pixel is the last axis of the result.
+    """
+    import numpy as np
+
+    pixel = np.arange(samples, dtype=np.float64)
+    edge = np.asarray(edge, dtype=np.float64)[..., None]
+    blur = np.asarray(blur, dtype=np.float64)[..., None]
+    crisp = np.clip(edge - pixel, 0.0, 1.0)
+    safe = np.where(blur > 0, blur, 1.0)
+
+    def antiderivative(u):
+        # The integral of the normal distribution function.
+        return (u * 0.5 * (1.0 + _erf(u / math.sqrt(2.0)))
+                + np.exp(-0.5 * u * u) / math.sqrt(2.0 * math.pi))
+
+    blurred = 1.0 - safe * (antiderivative((pixel + 1.0 - edge) / safe)
+                            - antiderivative((pixel - edge) / safe))
+    return np.where(blur > 0, blurred, crisp)
+
+
+def _unmix(rgb, outside, inside):
+    """Two-colour unmixing of source_boundary_evidence (F29).
+
+    Returns ``(coverage, residual, norm)``: the clipped projection of
+    ``rgb - outside`` onto ``inside - outside``, the RMS residual over the
+    channels and the squared contrast.  The channel axis is the last one.
+    """
+    import numpy as np
+
+    direction = inside - outside
+    norm = np.sum(direction * direction, axis=-1)
+    coverage = np.clip(np.sum((rgb - outside) * direction, axis=-1)
+                       / np.maximum(norm, 1e-9), 0, 1)
+    residual = np.sqrt(np.mean(
+        (rgb - (outside + coverage[..., None] * direction)) ** 2, axis=-1))
+    return coverage, residual, norm
+
+
+def _line_samples(start, end, step):
+    """Points after ``start`` up to ``end`` at spacing <= ``step``."""
+    length = math.dist(start, end)
+    count = max(1, int(math.ceil(length / step)))
+    return [(start[0] + (end[0] - start[0]) * index / count,
+             start[1] + (end[1] - start[1]) * index / count)
+            for index in range(1, count + 1)]
+
+
+def _bezier_samples(controls, step):
+    """Points after the first control point of one Bezier segment.
+
+    The derivative is bounded by the degree times the longest control leg,
+    so that many parameter steps keep every chord within ``step``.
+    """
+    degree = len(controls) - 1
+    legs = max(math.dist(controls[index], controls[index + 1])
+               for index in range(degree))
+    count = max(1, int(math.ceil(degree * legs / step)))
+    points = []
+    for index in range(1, count + 1):
+        t = index / count
+        work = [tuple(point) for point in controls]
+        for level in range(degree, 0, -1):
+            work = [((1 - t) * work[i][0] + t * work[i + 1][0],
+                     (1 - t) * work[i][1] + t * work[i + 1][1])
+                    for i in range(level)]
+        points.append(work[0])
+    points[-1] = tuple(controls[-1])
+    return points
+
+
+def _arc_samples(start, rx, ry, rotation, large, sweep, end, step):
+    """Points after ``start`` along one SVG elliptical arc (SVG F.6.5-F.6.6)."""
+    if math.dist(start, end) == 0:
+        return []
+    rx, ry = abs(rx), abs(ry)
+    if rx == 0 or ry == 0:
+        return _line_samples(start, end, step)
+    phi = math.radians(rotation)
+    cos_phi, sin_phi = math.cos(phi), math.sin(phi)
+    half_x = (start[0] - end[0]) / 2.0
+    half_y = (start[1] - end[1]) / 2.0
+    x1 = cos_phi * half_x + sin_phi * half_y
+    y1 = -sin_phi * half_x + cos_phi * half_y
+    scale = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry)
+    if scale > 1:
+        rx, ry = rx * math.sqrt(scale), ry * math.sqrt(scale)
+    numerator = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
+    denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1
+    factor = math.sqrt(max(0.0, numerator / denominator)) if denominator else 0.0
+    if bool(large) == bool(sweep):
+        factor = -factor
+    centre_x1 = factor * rx * y1 / ry
+    centre_y1 = -factor * ry * x1 / rx
+    centre_x = cos_phi * centre_x1 - sin_phi * centre_y1 + (start[0] + end[0]) / 2
+    centre_y = sin_phi * centre_x1 + cos_phi * centre_y1 + (start[1] + end[1]) / 2
+
+    def angle(ux, uy, vx, vy):
+        return math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+
+    ux, uy = (x1 - centre_x1) / rx, (y1 - centre_y1) / ry
+    vx, vy = (-x1 - centre_x1) / rx, (-y1 - centre_y1) / ry
+    theta = angle(1.0, 0.0, ux, uy)
+    delta = angle(ux, uy, vx, vy)
+    if not sweep and delta > 0:
+        delta -= 2 * math.pi
+    elif sweep and delta < 0:
+        delta += 2 * math.pi
+    count = max(1, int(math.ceil(abs(delta) * max(rx, ry) / step)))
+    points = []
+    for index in range(1, count + 1):
+        value = theta + delta * index / count
+        x, y = rx * math.cos(value), ry * math.sin(value)
+        points.append((centre_x + cos_phi * x - sin_phi * y,
+                       centre_y + sin_phi * x + cos_phi * y))
+    points[-1] = tuple(end)
+    return points
+
+
+def _flatten_path_data(data, step):
+    """Closed user-unit polylines of path data, spacing <= ``step``.
+
+    Every subpath is closed, as a fill closes it; the closing point is not
+    repeated.  Uses ``clean_base._parse_subpaths`` (absolute segments).
+    """
+    import numpy as np
+    from clean_base import _parse_subpaths
+
+    polylines = []
+    for subpath in _parse_subpaths(data or ""):
+        current = tuple(subpath["start"])
+        points = [current]
+        for segment in subpath["segs"]:
+            kind, values = segment[0], [float(value) for value in segment[1:]]
+            if kind == "L":
+                end = (values[0], values[1])
+                points.extend(_line_samples(current, end, step))
+            elif kind == "C":
+                end = (values[4], values[5])
+                points.extend(_bezier_samples(
+                    (current, (values[0], values[1]), (values[2], values[3]),
+                     end), step))
+            elif kind == "Q":
+                end = (values[2], values[3])
+                points.extend(_bezier_samples(
+                    (current, (values[0], values[1]), end), step))
+            elif kind == "A":
+                end = (values[5], values[6])
+                points.extend(_arc_samples(current, values[0], values[1],
+                                           values[2], values[3], values[4],
+                                           end, step))
+            else:
+                raise ValueError(f"evidence_unsupported_segment:{kind}")
+            current = end
+        start = tuple(subpath["start"])
+        if math.dist(current, start) > 0:
+            points.extend(_line_samples(current, start, step))
+        array = np.asarray(points, dtype=np.float64)
+        if len(array) > 1 and np.allclose(array[0], array[-1], rtol=0,
+                                          atol=1e-12):
+            array = array[:-1]
+        polylines.append(array)
+    return polylines
+
+
+def _number_attribute(node, name, default=None):
+    value = node.get(name)
+    if value is None:
+        if default is None:
+            raise ValueError(f"evidence_attribute_missing:{name}")
+        return float(default)
+    text = value.strip()
+    if text.endswith("px"):
+        text = text[:-2]
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"evidence_attribute_not_finite:{name}")
+    return number
+
+
+def element_outline(node, mapping, step=OUTLINE_SAMPLE_STEP_PX):
+    """Closed native polylines of one element's outline (PLAN 2.3).
+
+    User units map to native pixels through the document's own mapping,
+    ``native = scale * user + translate``.  Supports ``path`` and ``rect``
+    with equal radii; anything else raises ValueError.
+    """
+    import numpy as np
+
+    scale = float(mapping["scale"])
+    translate = np.asarray([float(value) for value in mapping["translate"]])
+    tag = _local(node.tag)
+    if tag == "path":
+        polylines = _flatten_path_data(node.get("d") or "", step / scale)
+    elif tag == "rect":
+        x = _number_attribute(node, "x", 0)
+        y = _number_attribute(node, "y", 0)
+        width = _number_attribute(node, "width")
+        height = _number_attribute(node, "height")
+        rx = node.get("rx")
+        ry = node.get("ry")
+        rx_value = _number_attribute(node, "rx") if rx is not None else None
+        ry_value = _number_attribute(node, "ry") if ry is not None else None
+        radius = rx_value if rx_value is not None else (ry_value or 0.0)
+        if (rx_value is not None and ry_value is not None
+                and rx_value != ry_value):
+            raise ValueError("evidence_unequal_rect_radii")
+        if width <= 0 or height <= 0:
+            raise ValueError("evidence_rect_empty")
+        polylines = [rect_family_outline(
+            {"x0": x, "y0": y, "x1": x + width, "y1": y + height,
+             "r": min(radius, width / 2, height / 2)}, step / scale)]
+    else:
+        raise ValueError(f"evidence_unsupported_element:{tag}")
+    return tuple(_resample_closed(polyline * scale + translate, step)
+                 for polyline in polylines if len(polyline) >= 3)
+
+
+def _resample_closed(polyline, step):
+    """Uniform closed resampling at spacing <= ``step`` (no repeated end)."""
+    import numpy as np
+
+    points = np.asarray(polyline, dtype=np.float64)
+    closed = np.vstack((points, points[:1]))
+    lengths = np.hypot(*np.diff(closed, axis=0).T)
+    total = float(lengths.sum())
+    if total <= 0:
+        return points[:1].copy()
+    count = max(3, int(math.ceil(total / step)))
+    cumulative = np.concatenate(([0.0], np.cumsum(lengths)))
+    positions = total * np.arange(count) / count
+    return np.column_stack((np.interp(positions, cumulative, closed[:, 0]),
+                            np.interp(positions, cumulative, closed[:, 1])))
+
+
+def rect_family_outline(params, step=OUTLINE_SAMPLE_STEP_PX):
+    """Closed polyline of an axis-aligned rounded rectangle, spacing <= step.
+
+    ``params`` holds ``x0``, ``y0``, ``x1``, ``y1`` and the corner radius
+    ``r`` (0 for a sharp rectangle).  Corners of a sharp rectangle are exact
+    vertices.  The direction is clockwise on screen (positive shoelace area
+    with y down), so the right-hand normal points outward.
+    """
+    import numpy as np
+
+    x0, y0, x1, y1 = (float(params[name]) for name in ("x0", "y0", "x1", "y1"))
+    radius = max(0.0, min(float(params.get("r", 0.0)), (x1 - x0) / 2,
+                          (y1 - y0) / 2))
+    pieces = []
+
+    def line(start, end):
+        length = math.dist(start, end)
+        if length <= 1e-12:
+            return
+        count = max(1, int(math.ceil(length / step)))
+        fraction = np.arange(count) / count
+        pieces.append(np.column_stack((start[0] + fraction * (end[0] - start[0]),
+                                       start[1] + fraction * (end[1] - start[1]))))
+
+    def arc(centre_x, centre_y, start):
+        if radius <= 1e-12:
+            return
+        count = max(1, int(math.ceil(0.5 * math.pi * radius / step)))
+        angles = start + 0.5 * math.pi * np.arange(count) / count
+        pieces.append(np.column_stack((centre_x + radius * np.cos(angles),
+                                       centre_y + radius * np.sin(angles))))
+
+    line((x0 + radius, y0), (x1 - radius, y0))
+    arc(x1 - radius, y0 + radius, -0.5 * math.pi)
+    line((x1, y0 + radius), (x1, y1 - radius))
+    arc(x1 - radius, y1 - radius, 0.0)
+    line((x1 - radius, y1), (x0 + radius, y1))
+    arc(x0 + radius, y1 - radius, 0.5 * math.pi)
+    line((x0, y1 - radius), (x0, y0 + radius))
+    arc(x0 + radius, y0 + radius, math.pi)
+    if not pieces:
+        raise ValueError("rect_family_outline_empty")
+    return np.vstack(pieces)
+
+
+def _project_closed(points, outline):
+    """Nearest point on one closed polyline: ``(arc, signed, total)``.
+
+    ``arc`` is the arc length of the nearest point, ``signed`` the distance
+    (outward positive, with vertex pseudo-normals) and ``total`` the
+    perimeter.  A coarse nearest vertex picks a window of segments that is
+    then searched exactly; the outline must be sampled densely (<= 0.25 px).
+    """
+    import numpy as np
+
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    vertices = np.asarray(outline, dtype=np.float64).reshape(-1, 2)
+    count = len(vertices)
+    if count < 3:
+        raise ValueError("outline_needs_three_vertices")
+    vectors = np.roll(vertices, -1, axis=0) - vertices
+    lengths = np.hypot(vectors[:, 0], vectors[:, 1])
+    total = float(lengths.sum())
+    if not total > 0:
+        raise ValueError("outline_has_no_length")
+    cumulative = np.concatenate(([0.0], np.cumsum(lengths)[:-1]))
+    ends = vertices + vectors
+    area = 0.5 * float(np.sum(vertices[:, 0] * ends[:, 1]
+                              - ends[:, 0] * vertices[:, 1]))
+    orientation = 1.0 if area >= 0 else -1.0
+    safe = np.where(lengths > 0, lengths, 1.0)
+    normals = orientation * np.column_stack((vectors[:, 1], -vectors[:, 0])) / safe[:, None]
+    pseudo = normals + np.roll(normals, 1, axis=0)
+    norm = np.hypot(pseudo[:, 0], pseudo[:, 1])
+    pseudo = np.where(norm[:, None] > 1e-12, pseudo / np.where(norm > 1e-12, norm, 1.0)[:, None],
+                      normals)
+    if not len(points):
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty.copy(), total
+    stride = max(1, count // max(1, int(math.ceil(total / 2.0))))
+    coarse = np.arange(0, count, stride)
+    nearest = np.empty(len(points), dtype=np.int64)
+    for first in range(0, len(points), 2048):
+        block = points[first:first + 2048]
+        squared = ((block[:, None, :] - vertices[coarse][None, :, :]) ** 2).sum(-1)
+        nearest[first:first + 2048] = coarse[np.argmin(squared, axis=1)]
+    half = 3 * stride + 8
+    offsets = np.arange(-half, half + 1)
+    arc = np.empty(len(points))
+    signed = np.empty(len(points))
+    for first in range(0, len(points), 2048):
+        block = points[first:first + 2048]
+        segments = (nearest[first:first + 2048, None] + offsets[None, :]) % count
+        starts = vertices[segments]
+        steps = vectors[segments]
+        squared_length = (steps ** 2).sum(-1)
+        t = np.clip(((block[:, None, :] - starts) * steps).sum(-1)
+                    / np.where(squared_length > 0, squared_length, 1.0), 0.0, 1.0)
+        closest = starts + t[..., None] * steps
+        squared = ((block[:, None, :] - closest) ** 2).sum(-1)
+        best = np.argmin(squared, axis=1)
+        rows = np.arange(len(block))
+        segment = segments[rows, best]
+        fraction = t[rows, best]
+        nearest_point = closest[rows, best]
+        normal = np.where((fraction <= 0)[:, None], pseudo[segment],
+                          np.where((fraction >= 1)[:, None],
+                                   pseudo[(segment + 1) % count], normals[segment]))
+        offset = block - nearest_point
+        distance = np.sqrt(squared[rows, best])
+        side = np.sign((offset * normal).sum(-1))
+        signed[first:first + 2048] = distance * np.where(side < 0, -1.0, 1.0)
+        arc[first:first + 2048] = np.mod(cumulative[segment] + fraction * lengths[segment], total)
+    return arc, signed, total
+
+
+def _project_traced(points, traced):
+    """Nearest traced subpath of each point: ``(distance, bin, bins)``.
+
+    Bins are PROFILE_BIN_PX of arc length per subpath, numbered over all
+    subpaths; ``bins`` lists ``(first_bin, bin_count)`` per subpath.
+    """
+    import numpy as np
+
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    distance = np.full(len(points), np.inf)
+    bin_index = np.full(len(points), -1, dtype=np.int64)
+    bins = []
+    first = 0
+    for polyline in traced:
+        arc, signed, total = _project_closed(points, polyline)
+        count = max(1, int(round(total / PROFILE_BIN_PX)))
+        index = np.minimum((arc / (total / count)).astype(np.int64), count - 1)
+        closer = np.abs(signed) < distance
+        distance = np.where(closer, np.abs(signed), distance)
+        bin_index = np.where(closer, first + index, bin_index)
+        bins.append((first, count))
+        first += count
+    return distance, bin_index, bins
+
+
+def _isolated_tree(node, ancestors):
+    """A root holding only this element's geometry, painted opaque black."""
+    import source_scene_window as ssw
+
+    root = ET.Element(f"{{{_SVG_NS}}}svg")
+    tag = _local(node.tag)
+    geometry = {name: node.get(name) for name in GEOMETRY_ATTRIBUTES.get(tag, ())
+                if node.get(name) is not None}
+    rule = ssw._resolved(node, ancestors, "fill-rule") or "nonzero"
+    ET.SubElement(root, f"{{{_SVG_NS}}}{tag}",
+                  {**geometry, "fill": "#000000", "fill-rule": rule})
+    return root
+
+
+def _tree_without(root, key):
+    """A copy of the document root with element ``key`` removed."""
+    clone = copy.deepcopy(root)
+    nodes = list(clone.iter())
+    target = nodes[key]
+    for parent in nodes:
+        for child in list(parent):
+            if child is target:
+                parent.remove(child)
+                return clone
+    raise ValueError("evidence_element_not_found")
+
+
+def _evidence_render(root, mapping, window):
+    """RGBA of one native window of an SVG tree at the document's scale.
+
+    Evidence only (masks and contacts); the guards use their own renders.
+    """
+    import numpy as np
+    import resvg_py
+    from PIL import Image
+
+    x0, y0, x1, y1 = window
+    scale = float(mapping["scale"])
+    tx, ty = (float(value) for value in mapping["translate"])
+    clone = copy.deepcopy(root)
+    clone.set("width", str(x1 - x0))
+    clone.set("height", str(y1 - y0))
+    clone.set("viewBox", " ".join(repr(float(value)) for value in (
+        (x0 - tx) / scale, (y0 - ty) / scale, (x1 - x0) / scale,
+        (y1 - y0) / scale)))
+    clone.attrib.pop("preserveAspectRatio", None)
+    ET.register_namespace("", _SVG_NS)
+    ET.register_namespace("inkscape", _INKSCAPE_NS)
+    png = resvg_py.svg_to_bytes(
+        svg_string=ET.tostring(clone, encoding="unicode"), width=x1 - x0,
+        height=y1 - y0, background=None, skip_system_fonts=True,
+        log_information=False, shape_rendering="geometric_precision")
+    with Image.open(io.BytesIO(png)) as image:
+        array = np.asarray(image.convert("RGBA")).copy()
+    if array.shape[:2] != (y1 - y0, x1 - x0):
+        raise ValueError("evidence_render_size_mismatch")
+    return array
+
+
+def _crossing_pixels(coverage, valid):
+    """``(axis, row, column)`` of each crossing, in the helper's point order.
+
+    Mirrors ``source_gradient_primitive._coverage_contour_points``: vertical
+    neighbour pairs first, then horizontal ones, each in row-major order;
+    the pair is ``(row, column)`` and the next pixel along ``axis``.
+    """
+    import numpy as np
+
+    rows = []
+    for axis in (0, 1):
+        a = coverage[:-1, :] if axis == 0 else coverage[:, :-1]
+        b = coverage[1:, :] if axis == 0 else coverage[:, 1:]
+        crossing = (a > .5) != (b > .5)
+        crossing &= ((valid[:-1, :] & valid[1:, :]) if axis == 0
+                     else (valid[:, :-1] & valid[:, 1:]))
+        yy, xx = np.where(crossing)
+        rows.append(np.column_stack((np.full(len(yy), axis), yy, xx)))
+    return np.concatenate(rows).astype(np.int64)
+
+
+def _edge_spreads(coverage, credible, pairs, selected):
+    """Gaussian edge spread at selected crossings, NaN where not measured.
+
+    The coverage line through a crossing along its pixel axis (8 pixels,
+    the pair in the middle) and the two parallel lines beside it must all
+    be credible, run monotonically from near 1 to near 0, and cross at
+    positions that differ by at most tan(10 degrees): the edge is straight
+    and near the axis there.  The middle line is then fitted by a pixel-
+    integrated Gaussian-blurred step whose position is the line's area; the
+    spread is the standard deviation of blur and pixel aperture together.
+    """
+    import numpy as np
+
+    spreads = np.full(len(pairs), np.nan)
+    indices = np.flatnonzero(selected)
+    if not len(indices):
+        return spreads
+    height, width = coverage.shape
+    samples = SPREAD_PROFILE_PIXELS
+    along = np.arange(samples) - (samples // 2 - 1)
+    across = np.array([-1, 0, 1])
+    axis, yy, xx = (pairs[indices, column] for column in range(3))
+    vertical = (axis == 0)[:, None, None]
+    rows = np.where(vertical, yy[:, None, None] + along[None, None, :],
+                    yy[:, None, None] + across[None, :, None])
+    columns = np.where(vertical, xx[:, None, None] + across[None, :, None],
+                       xx[:, None, None] + along[None, None, :])
+    inside = ((rows >= 0) & (rows < height) & (columns >= 0)
+              & (columns < width)).all(axis=(1, 2))
+    rows, columns = np.clip(rows, 0, height - 1), np.clip(columns, 0, width - 1)
+    lines = coverage[rows, columns]
+    trusted = credible[rows, columns].all(axis=(1, 2)) & inside
+    middle = samples // 2 - 1
+    falling = lines[:, 1, middle] > lines[:, 1, middle + 1]
+    lines = np.where(falling[:, None, None], lines, lines[:, :, ::-1])
+    rise = np.diff(lines, axis=-1).max(axis=(1, 2))
+    ends = ((lines[:, :, 0] >= 1 - SPREAD_PROFILE_END_MARGIN).all(axis=1)
+            & (lines[:, :, -1] <= SPREAD_PROFILE_END_MARGIN).all(axis=1))
+    position = lines.sum(axis=-1)
+    tilt = math.tan(math.radians(SPREAD_MAXIMUM_TILT_DEGREES))
+    straight = ((np.abs(position[:, 0] - position[:, 1]) <= tilt)
+                & (np.abs(position[:, 2] - position[:, 1]) <= tilt))
+    usable = np.flatnonzero(trusted & ends & straight
+                            & (rise <= SPREAD_MAXIMUM_STEP_RISE))
+    if len(usable) > SPREAD_MAXIMUM_SAMPLES:
+        usable = usable[np.unique(np.linspace(
+            0, len(usable) - 1, SPREAD_MAXIMUM_SAMPLES).astype(np.int64))]
+    if not len(usable):
+        return spreads
+    blur = np.arange(0.0, SPREAD_BLUR_MAXIMUM_PX + 1e-9, SPREAD_BLUR_STEP_PX)
+    model = _integrated_step(position[usable, 1][:, None], blur[None, :], samples)
+    error = ((model - lines[usable, 1][:, None, :]) ** 2).sum(axis=-1)
+    best = blur[np.argmin(error, axis=1)]
+    spreads[indices[usable]] = np.sqrt(best * best + 1.0 / 12.0)
+    return spreads
+
+
+def _usable_classes():
+    """Band classes whose edge points the profile uses.
+
+    Paper, and a band with no pixels at all (a sliver or notch of the trace
+    narrower than the band): nothing there contradicts the paper model the
+    points already passed.  A mixed band never counts; another ink counts
+    only under the ink-ink model.
+    """
+    if INK_INK_BINS not in INK_INK_POLICIES:
+        raise ValueError(f"unknown INK_INK_BINS policy {INK_INK_BINS!r}")
+    return ((BAND_UNKNOWN, BAND_PAPER, BAND_INK) if INK_INK_BINS == "model"
+            else (BAND_UNKNOWN, BAND_PAPER))
+
+
+def edge_points(document, key):
+    """Source edge evidence of one element (PLAN 2.4 steps 1-4).
+
+    ROI: the traced outline's native bbox dilated by ROI_DILATION_PX.  The
+    colour model is source_boundary_evidence's unmixing (F29) without its
+    cross-fitted supplement: paper P, the inside colour I as the 11x11 box
+    mean of the element's own core (its native mask eroded 5x5, foreground,
+    not in contact with another drawable, processed alpha >= 240), coverage,
+    RMS residual and credibility with the inherited thresholds; confident
+    paper has coverage 0 and contact pixels are never credible.  Edge points
+    are the 0.5-crossings of coverage between two credible 4-neighbour
+    pixels of the ROI that lie within EDGE_POINT_TRACE_DISTANCE_PX of the
+    traced outline.  Each carries the band class of its part of the traced
+    outline (the pixels 1.5-3 px outside it): paper, another ink, mixed or
+    unknown (no band pixels, as in a notch narrower than the band).  With
+    ``INK_INK_BINS == "model"`` the pixels next to a uniform
+    ink band are unmixed against that band's median colour B instead, with
+    the same contrast and residual tests (and no contact exclusion).
+    """
+    import numpy as np
+    from source_edge_reconstruction import _box_mean, _morph
+    from source_gradient_primitive import _coverage_contour_points
+
+    if INK_INK_BINS not in INK_INK_POLICIES:
+        raise ValueError(f"unknown INK_INK_BINS policy {INK_INK_BINS!r}")
+    node = document.nodes[key]
+    ancestors = document.ancestors(key)
+    for owner in [*ancestors, node]:
+        if owner.get("transform") is not None:
+            raise ValueError("evidence_transform_unsupported")
+    mapping = document.native_mapping
+    source = document.source_rgba
+    height, width = source.shape[:2]
+    traced = element_outline(node, mapping)
+    if not traced:
+        raise ValueError("evidence_outline_empty")
+    every = np.vstack(traced)
+    roi = (max(0, int(math.floor(every[:, 0].min() - ROI_DILATION_PX))),
+           max(0, int(math.floor(every[:, 1].min() - ROI_DILATION_PX))),
+           min(width, int(math.ceil(every[:, 0].max() + ROI_DILATION_PX))),
+           min(height, int(math.ceil(every[:, 1].max() + ROI_DILATION_PX))))
+    if roi[0] >= roi[2] or roi[1] >= roi[3]:
+        raise ValueError("evidence_roi_outside_canvas")
+    margin = EVIDENCE_WINDOW_MARGIN_PX
+    window = (max(0, roi[0] - margin), max(0, roi[1] - margin),
+              min(width, roi[2] + margin), min(height, roi[3] + margin))
+    wx0, wy0, wx1, wy1 = window
+    mask = _evidence_render(_isolated_tree(node, ancestors), mapping,
+                            window)[:, :, 3] >= 128
+    others = _evidence_render(_tree_without(document.root, key), mapping,
+                              window)[:, :, 3]
+    foreground, background = document.source_masks()
+    fg = foreground[wy0:wy1, wx0:wx1]
+    bg = background[wy0:wy1, wx0:wx1]
+    rgb = source[wy0:wy1, wx0:wx1, :3].astype(np.float64)
+    processed_alpha = document.reference_rgba[wy0:wy1, wx0:wx1, 3]
+    paper = np.asarray(document.paper["rgb"], dtype=np.float64)
+
+    # Paper model (source_boundary_evidence.py, F29), unchanged.
+    contact = _morph(others >= CONTACT_ALPHA_MINIMUM, CONTACT_DILATION_KERNEL_PX)
+    core = (_morph(mask, CORE_EROSION_KERNEL_PX, erode=True) & fg & ~contact
+            & (processed_alpha >= CORE_PROCESSED_ALPHA_MINIMUM))
+    inside, count = _box_mean(rgb, core, INSIDE_BOX_MEAN_RADIUS_PX)
+    coverage, residual, norm = _unmix(rgb, paper, inside)
+    coverage[bg] = 0
+    credible = (((count > CREDIBLE_MINIMUM_BOX_COUNT_EXCLUSIVE)
+                 & (norm >= CREDIBLE_MINIMUM_CONTRAST_SQUARED)
+                 & (residual <= CREDIBLE_MAXIMUM_RMS_RESIDUAL)) | bg) & ~contact
+
+    roi_mask = np.zeros(mask.shape, dtype=bool)
+    roi_mask[roi[1] - wy0:roi[3] - wy0, roi[0] - wx0:roi[2] - wx0] = True
+    reach = 2 * (int(math.ceil(OUTSIDE_BAND_PX[1])) + 1) + 1
+    near = roi_mask & _morph(mask, reach) & ~_morph(mask, reach, erode=True)
+    near_y, near_x = np.nonzero(near)
+    centres = np.column_stack((near_x + wx0 + 0.5, near_y + wy0 + 0.5))
+    near_distance, near_bin, bins = _project_traced(centres, traced)
+    total_bins = sum(bin_count for _first, bin_count in bins)
+    band = ((~mask[near_y, near_x]) & (near_distance >= OUTSIDE_BAND_PX[0])
+            & (near_distance <= OUTSIDE_BAND_PX[1]))
+
+    # Band class per traced bin, pooled with the neighbouring bins.
+    band_bins = near_bin[band]
+    band_paper = bg[near_y[band], near_x[band]]
+    band_ink = fg[near_y[band], near_x[band]] & ~band_paper
+    pooled_bins, pooled_pixels = [], []
+    owner = np.zeros(total_bins, dtype=np.int64)
+    sizes = np.ones(total_bins, dtype=np.int64)
+    for first, bin_count in bins:
+        owner[first:first + bin_count] = first
+        sizes[first:first + bin_count] = bin_count
+    pixel_index = np.arange(len(band_bins))
+    for shift in range(-BAND_CLASS_NEIGHBOUR_BINS, BAND_CLASS_NEIGHBOUR_BINS + 1):
+        base = owner[band_bins]
+        pooled_bins.append(base + (band_bins - base + shift) % sizes[band_bins])
+        pooled_pixels.append(pixel_index)
+    pooled_bins = np.concatenate(pooled_bins) if pooled_bins else np.zeros(0, np.int64)
+    pooled_pixels = np.concatenate(pooled_pixels) if pooled_pixels else np.zeros(0, np.int64)
+    pixels_per_bin = np.bincount(pooled_bins, minlength=total_bins)
+    paper_per_bin = np.bincount(pooled_bins, weights=band_paper[pooled_pixels],
+                                minlength=total_bins)
+    ink_per_bin = np.bincount(pooled_bins, weights=band_ink[pooled_pixels],
+                              minlength=total_bins)
+    classes = np.full(total_bins, BAND_MIXED, dtype=np.int64)
+    classes[pixels_per_bin == 0] = BAND_UNKNOWN
+    classes[(pixels_per_bin > 0) & (paper_per_bin == pixels_per_bin)] = BAND_PAPER
+    ink_bins = np.flatnonzero((pixels_per_bin > 0) & (ink_per_bin == pixels_per_bin))
+    classes[ink_bins] = BAND_INK
+    ink_colours = np.full((total_bins, 3), np.nan)
+    if INK_INK_BINS == "model" and len(ink_bins):
+        band_rgb = rgb[near_y[band], near_x[band]]
+        order = np.argsort(pooled_bins, kind="stable")
+        sorted_bins = pooled_bins[order]
+        starts = np.searchsorted(sorted_bins, ink_bins, side="left")
+        stops = np.searchsorted(sorted_bins, ink_bins, side="right")
+        for bin_id, start, stop in zip(ink_bins, starts, stops):
+            colours = band_rgb[pooled_pixels[order[start:stop]]]
+            median = np.median(colours, axis=0)
+            spread = np.median(np.abs(colours - median), axis=0)
+            if float(spread.max()) <= INK_INK_BAND_MAD_MAXIMUM:
+                ink_colours[bin_id] = median
+            else:
+                classes[bin_id] = BAND_MIXED
+        # Ink model: pixels next to a uniform ink band are unmixed against B.
+        ink_pixel = ((near_distance <= OUTSIDE_BAND_PX[1])
+                     & (classes[near_bin] == BAND_INK))
+        rows, cols = near_y[ink_pixel], near_x[ink_pixel]
+        outside = ink_colours[near_bin[ink_pixel]]
+        ink_coverage, ink_residual, ink_norm = _unmix(rgb[rows, cols], outside,
+                                                      inside[rows, cols])
+        coverage[rows, cols] = ink_coverage
+        credible[rows, cols] = ((count[rows, cols] > CREDIBLE_MINIMUM_BOX_COUNT_EXCLUSIVE)
+                                & (ink_norm >= CREDIBLE_MINIMUM_CONTRAST_SQUARED)
+                                & (ink_residual <= CREDIBLE_MAXIMUM_RMS_RESIDUAL))
+
+    valid = credible & roi_mask
+    crossings = _coverage_contour_points(coverage, valid)
+    pairs = _crossing_pixels(coverage, valid)
+    if len(crossings) != len(pairs):
+        raise RuntimeError("evidence_crossing_order_mismatch")
+    points = (np.asarray(crossings, dtype=np.float64).reshape(-1, 2)
+              + np.array([wx0, wy0], dtype=np.float64))
+    distance, point_bin, _bins = _project_traced(points, traced)
+    keep = distance <= EDGE_POINT_TRACE_DISTANCE_PX
+    point_classes = np.where(point_bin >= 0, classes[np.maximum(point_bin, 0)],
+                             BAND_UNKNOWN)
+    spreads = _edge_spreads(coverage, credible, pairs,
+                            keep & np.isin(point_classes, _usable_classes()))
+    kept_classes = point_classes[keep]
+    summary = {
+        "roi": list(roi),
+        "window": list(window),
+        "ink_ink_bins": INK_INK_BINS,
+        "paper_rgb": [float(value) for value in paper],
+        "core_pixels": int(core.sum()),
+        "contact_pixels_in_roi": int((contact & roi_mask).sum()),
+        "credible_pixels_in_roi": int(valid.sum()),
+        "crossings": int(len(points)),
+        "edge_points": int(keep.sum()),
+        "points_by_band": {name: int(np.count_nonzero(kept_classes == code))
+                           for code, name in enumerate(BAND_CLASS_NAMES)},
+        "traced_bins": int(total_bins),
+        "traced_bins_by_band": {name: int(np.count_nonzero(classes == code))
+                                for code, name in enumerate(BAND_CLASS_NAMES)},
+        "spread_samples": int(np.count_nonzero(np.isfinite(spreads[keep]))),
+    }
+    return EdgeEvidence(
+        key=int(key), roi=roi, window=window, traced=traced,
+        points=points[keep], classes=kept_classes, spreads=spreads[keep],
+        ink_ink=INK_INK_BINS, summary=summary)
+
+
+def edge_profile(evidence, outline):
+    """Displacement profile of the edge points against one candidate outline.
+
+    PLAN 2.4 steps 5-6: every edge point is projected onto the closed
+    ``outline`` (native, sampled at <= OUTLINE_SAMPLE_STEP_PX) as arc length
+    s and signed distance d (outward positive); points are binned by s into
+    equal bins of about PROFILE_BIN_PX.  A bin is valid when it holds points
+    and every one of them has a usable band class (``_usable_classes``:
+    paper or no band; also uniform ink with ``INK_INK_BINS == "model"``);
+    its value is the median d.  Returns
+    the statistics ``decide`` judges (``f_valid``, ``sigma``, ``w``,
+    ``max_dev``, ``A3``) with ``tau``, counts, and the per-bin arrays under
+    ``profile``.
+    """
+    import numpy as np
+
+    usable_codes = _usable_classes()
+    points = np.asarray(evidence.points, dtype=np.float64).reshape(-1, 2)
+    classes = np.asarray(evidence.classes)
+    spreads = np.asarray(evidence.spreads, dtype=np.float64)
+    arc, signed, total = _project_closed(points, outline)
+    bin_count = max(1, int(round(total / PROFILE_BIN_PX)))
+    index = np.minimum((arc / (total / bin_count)).astype(np.int64), bin_count - 1)
+    usable = np.isin(classes, usable_codes)
+    points_per_bin = np.bincount(index, minlength=bin_count)
+    unusable_per_bin = np.bincount(index[~usable], minlength=bin_count)
+    valid = (points_per_bin > 0) & (unusable_per_bin == 0)
+    values = np.full(bin_count, np.nan)
+    order = np.lexsort((signed, index))
+    sorted_index, sorted_signed = index[order], signed[order]
+    starts = np.searchsorted(sorted_index, np.arange(bin_count), side="left")
+    lows = starts + (points_per_bin - 1) // 2
+    highs = starts + points_per_bin // 2
+    filled = np.flatnonzero(valid)
+    values[filled] = 0.5 * (sorted_signed[lows[filled]] + sorted_signed[highs[filled]])
+
+    window = int(MOVING_MEAN_WINDOW_BINS)
+    offsets = range(-((window - 1) // 2), window // 2 + 1)
+    total_value = np.zeros(bin_count)
+    total_count = np.zeros(bin_count)
+    for offset in offsets:
+        shifted = np.roll(values, -offset)
+        present = ~np.isnan(shifted)
+        total_value += np.where(present, shifted, 0.0)
+        total_count += present
+    mean = np.where(total_count >= MOVING_MEAN_MINIMUM_VALID_BINS,
+                    total_value / np.maximum(total_count, 1), np.nan)
+    both = valid & ~np.isnan(mean)
+    if both.any():
+        deviation = values[both] - mean[both]
+        sigma = MAD_TO_SIGMA * float(np.median(np.abs(
+            deviation - np.median(deviation))))
+    else:
+        sigma = 0.0
+    defined = ~np.isnan(mean)
+    max_dev = float(np.max(np.abs(mean[defined]))) if defined.any() else 0.0
+    run = int(SYSTEMATIC_RUN_BINS)
+    sign = np.where(defined, np.sign(np.where(defined, mean, 0.0)), 0.0)
+    magnitude = np.where(defined, np.abs(np.where(defined, mean, 0.0)), 0.0)
+    level = np.full(bin_count, np.inf)
+    same = np.ones(bin_count, dtype=bool)
+    for offset in range(run):
+        shifted_sign = np.roll(sign, -offset)
+        same &= (shifted_sign == sign) & (sign != 0)
+        level = np.minimum(level, np.roll(magnitude, -offset))
+    a3 = float(level[same].max()) if same.any() else 0.0
+    in_valid_bin = valid[index] & usable
+    measured = spreads[in_valid_bin]
+    measured = measured[np.isfinite(measured)]
+    spread = float(np.median(measured)) if len(measured) else CRISP_EDGE_SPREAD_PX
+    f_valid = float(np.count_nonzero(valid)) / bin_count
+    return {
+        "f_valid": f_valid,
+        "sigma": sigma,
+        "w": spread,
+        "max_dev": max_dev,
+        "A3": a3,
+        "tau": tolerance(spread, sigma),
+        "bins": bin_count,
+        "valid_bins": int(np.count_nonzero(valid)),
+        "points": int(len(points)),
+        "usable_points": int(np.count_nonzero(usable)),
+        "spread_samples": int(len(measured)),
+        "w_source": "measured" if len(measured) else "crisp_default",
+        "perimeter_px": total,
+        "profile": {"d": values, "d_bar": mean, "valid": valid},
+    }
+
+
+def profile_evidence(stats):
+    """The fields of one profile that ``decide`` and the report use."""
+    return {name: float(stats[name]) for name in (*EVIDENCE_FIELDS, "tau")}
+
+
+def _rect_family_sdf(points, x0, y0, x1, y1, radius):
+    """Signed distance (outside positive) to an axis-aligned rounded rect."""
+    import numpy as np
+
+    centre_x, centre_y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    qx = np.abs(points[:, 0] - centre_x) - ((x1 - x0) / 2.0 - radius)
+    qy = np.abs(points[:, 1] - centre_y) - ((y1 - y0) / 2.0 - radius)
+    outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+    return outside + np.minimum(np.maximum(qx, qy), 0.0) - radius
+
+
+def rect_family_params(kind, vector):
+    """``{x0, y0, x1, y1, r}`` of one kind's parameter vector."""
+    values = [float(value) for value in vector]
+    if kind == "rect":
+        x0, y0, x1, y1 = values
+        radius = 0.0
+    elif kind == "round_rect":
+        x0, y0, x1, y1, radius = values
+    elif kind == "stadium":
+        x0, y0, x1, y1 = values
+        radius = min(x1 - x0, y1 - y0) / 2.0
+    else:
+        raise ValueError(f"unknown rect-family kind {kind!r}")
+    return {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "r": radius}
+
+
+def _rect_family_vector(kind, params):
+    vector = [params["x0"], params["y0"], params["x1"], params["y1"]]
+    if kind == "round_rect":
+        vector.append(params["r"])
+    return vector
+
+
+def _rect_family_valid(kind, params):
+    width, height = params["x1"] - params["x0"], params["y1"] - params["y0"]
+    if not (width > 0 and height > 0 and all(
+            math.isfinite(value) for value in params.values())):
+        return False
+    if kind == "round_rect":
+        return 0.0 < params["r"] < min(width, height) / 2.0
+    return True
+
+
+def fit_rect_family(points, kind):
+    """Fit one rect-family candidate to native edge points.
+
+    The initial sides come from source_gradient_primitive's helpers: the
+    equal-radius rounded rectangle takes sides and radius from
+    ``_roundrect_sides_and_radius`` (its support checks raise ValueError);
+    the sharp rectangle and the stadium (``r = min(w, h) / 2``) take the
+    side medians only.  A Huber-weighted Gauss-Newton fit of the signed
+    distance then refines the parameters.  Returns ``{x0, y0, x1, y1, r}``.
+    """
+    import numpy as np
+    from source_gradient_primitive import (_roundrect_side_medians,
+                                           _roundrect_sides_and_radius)
+
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(points) < FIT_MINIMUM_POINTS:
+        raise ValueError(REASON_INSUFFICIENT_EDGE_POINTS)
+    if kind == "round_rect":
+        sides = _roundrect_sides_and_radius(points, 1.0)
+        initial = {"x0": sides["left"], "y0": sides["top"],
+                   "x1": sides["right"], "y1": sides["bottom"],
+                   "r": sides["radius"]}
+    else:
+        left, right, top, bottom = _roundrect_side_medians(points)
+        initial = rect_family_params(kind, (left, top, right, bottom))
+    if not _rect_family_valid(kind, initial):
+        raise ValueError(REASON_FIT_DEGENERATE)
+    vector = np.asarray(_rect_family_vector(kind, initial), dtype=np.float64)
+
+    def residuals(values):
+        params = rect_family_params(kind, values)
+        return _rect_family_sdf(points, params["x0"], params["y0"],
+                                params["x1"], params["y1"], params["r"])
+
+    def loss(values, limit):
+        absolute = np.abs(residuals(values))
+        return float(np.sum(np.where(absolute <= limit, 0.5 * absolute ** 2,
+                                     limit * (absolute - 0.5 * limit))))
+
+    step_size = 1e-5
+    for _iteration in range(FIT_MAXIMUM_ITERATIONS):
+        current = residuals(vector)
+        centre = float(np.median(current))
+        scale = max(FIT_MINIMUM_SCALE_PX,
+                    MAD_TO_SIGMA * float(np.median(np.abs(current - centre))))
+        limit = FIT_HUBER_K * scale
+        absolute = np.abs(current)
+        weights = np.where(absolute <= limit, 1.0, limit / np.maximum(absolute, 1e-12))
+        jacobian = np.empty((len(points), len(vector)))
+        for column in range(len(vector)):
+            delta = np.zeros(len(vector))
+            delta[column] = step_size
+            jacobian[:, column] = (residuals(vector + delta)
+                                   - residuals(vector - delta)) / (2 * step_size)
+        normal = jacobian.T @ (jacobian * weights[:, None])
+        gradient = jacobian.T @ (weights * current)
+        damping = 1e-9 * max(1.0, float(np.trace(normal)) / len(vector))
+        try:
+            step = -np.linalg.solve(normal + damping * np.eye(len(vector)),
+                                    gradient)
+        except np.linalg.LinAlgError:
+            break
+        before = loss(vector, limit)
+        accepted = False
+        for _halving in range(12):
+            trial = vector + step
+            if (_rect_family_valid(kind, rect_family_params(kind, trial))
+                    and loss(trial, limit) <= before):
+                vector, accepted = trial, True
+                break
+            step = step / 2.0
+        if not accepted or float(np.max(np.abs(step))) < 1e-7:
+            break
+    params = rect_family_params(kind, vector)
+    if not _rect_family_valid(kind, params):
+        raise ValueError(REASON_FIT_DEGENERATE)
+    if kind == "round_rect" and not (
+            ROUND_RECT_RADIUS_MARGIN_PX <= params["r"]
+            < min(params["x1"] - params["x0"], params["y1"] - params["y0"]) / 2.0
+            - ROUND_RECT_RADIUS_MARGIN_PX):
+        raise ValueError(REASON_RADIUS_AMBIGUOUS)
+    return params
+
+
+def snap_value(value, grids=SNAP_GRIDS_PX):
+    """Snap one native coordinate or radius (PLAN 2.5).
+
+    The coarsest grid g for which the nearest grid value is within
+    ``SNAP_MAXIMUM_FRACTION_OF_GRID * g``; otherwise the value rounded to
+    ``UNSNAPPED_DECIMALS``.  Returns ``(value, grid or None)``.
+    """
+    value = float(value)
+    for grid in grids:
+        snapped = math.floor(value / grid + 0.5) * grid
+        if abs(snapped - value) <= grid * SNAP_MAXIMUM_FRACTION_OF_GRID + 1e-12:
+            return float(snapped), float(grid)
+    return round(value, UNSNAPPED_DECIMALS), None
+
+
+def snap_rect_family(kind, params, seam_edges=()):
+    """Snap a rect-family candidate's edges and radius (PLAN 2.5).
+
+    Edges named in ``seam_edges`` (``x0``, ``y0``, ``x1``, ``y1``), shared
+    with a seam partner, use the integer grid only.  A stadium's radius
+    follows its snapped sides; a sharp rectangle keeps ``r = 0``.  Returns
+    ``(params, grids)`` with each value's grid (None when unsnapped).
+    """
+    snapped, grids = {}, {}
+    for name in ("x0", "y0", "x1", "y1"):
+        choices = (SEAM_GRID_PX,) if name in seam_edges else SNAP_GRIDS_PX
+        snapped[name], grids[name] = snap_value(params[name], choices)
+    if kind == "round_rect":
+        snapped["r"], grids["r"] = snap_value(params["r"])
+    else:
+        snapped["r"] = rect_family_params(
+            kind, _rect_family_vector(kind, snapped))["r"]
+        grids["r"] = None
+    return snapped, grids
+
+
+def round_rect_family(kind, params):
+    """The unsnapped fit rounded to ``UNSNAPPED_DECIMALS``."""
+    rounded = {name: round(float(params[name]), UNSNAPPED_DECIMALS)
+               for name in ("x0", "y0", "x1", "y1")}
+    if kind == "round_rect":
+        rounded["r"] = round(float(params["r"]), UNSNAPPED_DECIMALS)
+    else:
+        rounded["r"] = rect_family_params(
+            kind, _rect_family_vector(kind, rounded))["r"]
+    return rounded
+
+
+def is_circle_class(params, tau):
+    """``|w - h| <= tau`` and ``r >= min(w, h) / 2 - tau`` (left to C3)."""
+    width, height = params["x1"] - params["x0"], params["y1"] - params["y0"]
+    return (abs(width - height) <= tau
+            and params["r"] >= min(width, height) / 2.0 - tau)
+
+
+def traced_distance(evidence, outline):
+    """Largest distance from the traced outline to one candidate outline."""
+    import numpy as np
+
+    largest = 0.0
+    for polyline in evidence.traced:
+        _arc, signed, _total = _project_closed(polyline, outline)
+        if len(signed):
+            largest = max(largest, float(np.max(np.abs(signed))))
+    return largest
+
+
+def assess_rect_family(evidence, *, seam_edges=()):
+    """Judge the rect-family candidates of one element, simplest first.
+
+    Each kind of RECT_FAMILY_KINDS is fitted to the usable edge points; a
+    fit farther than PREFILTER_TRACED_DISTANCE_PX from the traced outline
+    is not judged (C1 eligibility).  The others are profiled and decided
+    (PLAN 2.5); the first ACCEPT wins.  The winner's snapped parameters are
+    profiled again and must still ACCEPT; otherwise the fit rounded to
+    UNSNAPPED_DECIMALS is profiled and must ACCEPT, or the candidate fails
+    closed.  Returns ``candidates`` (one row per kind tried) and
+    ``selected`` (the accepted row or None).  Rows carry the native
+    parameters, the traced outline's largest distance to the candidate,
+    the profile evidence, the decision and whether the candidate is of the
+    circle class.
+    """
+    import numpy as np
+
+    usable = np.isin(np.asarray(evidence.classes), _usable_classes())
+    points = np.asarray(evidence.points, dtype=np.float64)[usable]
+    result = {"candidates": [], "selected": None, "usable_points": int(len(points))}
+    for kind in RECT_FAMILY_KINDS:
+        row = {"kind": kind}
+        result["candidates"].append(row)
+        try:
+            params = fit_rect_family(points, kind)
+        except ValueError as exc:
+            row.update(status="unavailable", reason=str(exc))
+            continue
+        outline = rect_family_outline(params)
+        distance = traced_distance(evidence, outline)
+        row.update(params=params, traced_distance_px=distance)
+        if distance > PREFILTER_TRACED_DISTANCE_PX:
+            row.update(status="prefiltered", reason=REASON_PREFILTER)
+            continue
+        stats = edge_profile(evidence, outline)
+        decision = decide(profile_evidence(stats))
+        row.update(status="decided", evidence=profile_evidence(stats),
+                   decision=decision,
+                   counts={name: stats[name] for name in (
+                       "bins", "valid_bins", "points", "usable_points",
+                       "spread_samples", "w_source")},
+                   circle_class=is_circle_class(params, decision["tau"])
+                   if decision["tau"] is not None else False)
+        if decision["verdict"] != VERDICT_ACCEPT:
+            continue
+        snapped, grids = snap_rect_family(kind, params, seam_edges)
+        snapped_outline = rect_family_outline(snapped)
+        snapped_stats = edge_profile(evidence, snapped_outline)
+        snapped_decision = decide(profile_evidence(snapped_stats))
+        row["snap"] = {"params": snapped, "grids": grids,
+                       "evidence": profile_evidence(snapped_stats),
+                       "decision": snapped_decision}
+        if snapped_decision["verdict"] == VERDICT_ACCEPT:
+            final, final_stats, final_decision, snapped_used = (
+                snapped, snapped_stats, snapped_decision, True)
+            final_outline = snapped_outline
+        else:
+            final = round_rect_family(kind, params)
+            final_outline = rect_family_outline(final)
+            final_stats = edge_profile(evidence, final_outline)
+            final_decision = decide(profile_evidence(final_stats))
+            snapped_used = False
+            if final_decision["verdict"] != VERDICT_ACCEPT:
+                row.update(status="rejected", reason=REASON_ROUNDING_NOT_ACCEPTED,
+                           final_decision=final_decision)
+                continue
+        row.update(status="accepted", final=final, snapped=snapped_used,
+                   final_evidence=profile_evidence(final_stats),
+                   final_decision=final_decision,
+                   final_traced_distance_px=traced_distance(evidence, final_outline),
+                   circle_class=is_circle_class(final, final_decision["tau"]))
+        result["selected"] = row
+        break
+    return result
+
+
+# --------------------------------------------------------------------------
+# C1 generator (PLAN 3, C1): sharp rectangle, equal-radius rounded rectangle
+# and stadium for flat fills.  Eligibility (PLAN 2.10 plus the C1 size
+# rule), seams, the emission contract (2.7) and hints.
+# --------------------------------------------------------------------------
+
+RECT_FAMILY_GENERATOR = "rect_family"
+# C1 size rule: a traced bbox side below this many native px is left to C7.
+MINIMUM_SIDE_PX = 8.0
+# A seam: at least SEAM_MINIMUM_RUN_PX of an element's traced outline lies
+# within SEAM_COINCIDENCE_PX of another drawable's outline.  The sides on a
+# seam snap to the integer grid (PLAN 2.5) and move only together with every
+# partner, to the same coordinate, in one sub-change; otherwise none moves.
+SEAM_COINCIDENCE_PX = 0.75
+SEAM_MINIMUM_RUN_PX = 3.0
+# A hint needs an UNDECIDABLE candidate with max_dev within this multiple of
+# tau: the rule PLAN 4 gives C3's hints, applied to C1's kinds.
+HINT_MAXIMUM_RATIO = 1.5
+EMITTED_MAXIMUM_DECIMALS = 6
+
+SHAPE_CLAIM_ATTRIBUTE = "data-avc-regular-shape"
+EDITS_CLAIM_ATTRIBUTE = "data-avc-regular-edits"
+TOLERANCE_CLAIM_ATTRIBUTE = "data-avc-regular-tolerance-px"
+DEVIATION_CLAIM_ATTRIBUTE = "data-avc-regular-max-deviation-px"
+HINT_CLAIM_ATTRIBUTE = "data-avc-regular-hint"
+VERDICT_CLAIM_ATTRIBUTE = "data-avc-regular-verdict"
+# Geometry claims describe the emitted geometry and go stale when it
+# changes; source-evidence claims describe the source and stay (PLAN 2.7).
+GEOMETRY_CLAIMS = (SHAPE_CLAIM_ATTRIBUTE, EDITS_CLAIM_ATTRIBUTE,
+                   TOLERANCE_CLAIM_ATTRIBUTE, DEVIATION_CLAIM_ATTRIBUTE)
+SOURCE_EVIDENCE_CLAIMS = (HINT_CLAIM_ATTRIBUTE, VERDICT_CLAIM_ATTRIBUTE)
+SHAPE_CLAIM_VALUES = types.MappingProxyType({
+    "rect": "rect", "round_rect": "round-rect", "stadium": "stadium"})
+HINT_CLAIM_VALUES = types.MappingProxyType({
+    "rect": "rect", "round_rect": "round-rect", "stadium": "round-rect"})
+# The handoff wording (PLAN C1 change 5); designer-facing text is U7.
+HINT_TEXTS = types.MappingProxyType({
+    "rect": "可能是矩形，未套用；原圖證據不足以判定。",
+    "round-rect": "可能是圓角矩形，未套用；原圖證據不足以判定。",
+})
+# Sub-change kind of a hint: render-neutral, so it joins the exact
+# sub-transaction and is proven by native render equality.
+HINT_KIND = "hint"
+SEAM_CLASS_KIND = "seam-class"
+
+# ``eligible`` counts every shape element once: under ELIGIBLE when C1
+# judged it, otherwise under its skip reason.
+ELIGIBLE = "eligible"
+SKIP_NOT_PATH = "not_path"
+SKIP_GRADIENT_OWNED = "gradient_owned"
+SKIP_PARTIAL_PAINT = "gradient_partial_paint"
+SKIP_SOURCE_RECOVERY = "source_recovery"
+SKIP_FILL_UNRESOLVED = "fill_unresolved"
+SKIP_FILL_NOT_SOLID = "fill_not_solid"
+SKIP_TRANSLUCENT = "translucent_paint"
+SKIP_STROKED = "stroked"
+SKIP_TRANSFORMED = "transformed"
+SKIP_CLIPPED = "clipped"
+SKIP_MASKED = "masked"
+SKIP_FILTERED = "filtered"
+SKIP_COMPOUND = "compound_path"
+SKIP_NOT_CLOSED = "path_not_closed"
+SKIP_COMMANDS = "unsupported_path_commands"
+SKIP_GEOMETRY = "geometry_unreadable"
+SKIP_TOO_SMALL = "below_minimum_size"
+SKIP_EVIDENCE = "evidence_unavailable"
+SKIP_CIRCLE_CLASS = "deferred_circle_class"
+# Elements the evidence accepted that a seam keeps unchanged.
+REASON_SEAM_PARTNER = "seam_partner_not_regularized"
+REASON_SEAM_CLASS = "seam_class_not_regularized"
+REASON_SEAM_GRID = "seam_not_on_integer_grid"
+REASON_SEAM_SHARED = "seam_coordinate_not_shared"
+SEAM_CORNER = "corner"
+
+_HEX_COLOUR = re.compile(r"#(?:[0-9a-f]{3}|[0-9a-f]{6})")
+_UNRESOLVED_PAINT = frozenset({"", "inherit", "currentcolor", "unset", "initial",
+                               "revert", "revert-layer"})
+_URL_REFERENCE = re.compile(r"url\(\s*['\"]?#([^)'\"\s]+)['\"]?\s*\)", re.I)
+_PATH_COMMAND = re.compile(r"[MmZzLlHhVvCcSsQqTtAa]")
+_POINT_NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _declarations(node):
+    """``style`` declarations of one node, names lower-cased."""
+    result = {}
+    for item in (node.get("style") or "").split(";"):
+        if ":" in item:
+            name, value = item.split(":", 1)
+            name = name.strip().lower()
+            if name:
+                result[name] = value.strip()
+    return result
+
+
+def _own_property(node, name):
+    """One node's own value: a style declaration before the attribute."""
+    style = _declarations(node)
+    if name in style:
+        return style[name]
+    return node.get(name)
+
+
+def _inherited_property(node, ancestors, name):
+    """CSS precedence up the chain, as ``designer_quality._property``."""
+    for owner in [node, *reversed(ancestors)]:
+        value = _own_property(owner, name)
+        if value is not None:
+            return value
+    return None
+
+
+def _is_unit_opacity(value):
+    text = str(value).strip()
+    try:
+        number = float(text[:-1]) / 100.0 if text.endswith("%") else float(text)
+    except ValueError:
+        return False
+    return number == 1.0
+
+
+def _single_subpath_reason(data):
+    """PLAN 2.10 single-subpath rule: one M, closed by one final Z, and
+    absolute M/L/C/A/Z only."""
+    commands = _PATH_COMMAND.findall(data or "")
+    closes = [index for index, command in enumerate(commands)
+              if command in "Zz"]
+    if (sum(command in "Mm" for command in commands) > 1
+            or len(closes) > 1 or (closes and closes[0] != len(commands) - 1)):
+        return SKIP_COMPOUND
+    if (not commands or commands[0] != "M"
+            or any(command not in "MLCAZ" for command in commands)):
+        return SKIP_COMMANDS
+    if not closes:
+        return SKIP_NOT_CLOSED
+    return None
+
+
+def partial_paint_ids(gradient_info):
+    """Ids a partial-paint gradient detail owns (PLAN 2.10 ownership).
+
+    The gradient id, its candidate, proposal and gradient-object ids, and
+    the ids of the existing paths it painted (``drawable_records``), for
+    every detail whose paint-only proof is a partial selection, as
+    ``source_repair_stage._is_partial_paint`` reads it.
+    """
+    identifiers = set()
+    for detail in gradient_info or ():
+        try:
+            proof = detail["validation"]["geometry"]["source_paint_only"]
+        except (KeyError, TypeError):
+            continue
+        if not isinstance(proof, collections.abc.Mapping) or (
+                proof.get("partial_selection") is not True):
+            continue
+        identifiers.update(str(value) for value in (
+            detail.get("id"), detail.get("candidate_id"),
+            detail.get("proposal_id"), proof.get("gradient_object_id"))
+            if value)
+        identifiers.update(str(record.get("id"))
+                           for record in proof.get("drawable_records") or ()
+                           if isinstance(record, collections.abc.Mapping)
+                           and record.get("id"))
+    return frozenset(identifiers)
+
+
+def rect_family_ineligibility(document, key, node, ancestors,
+                              partial_paint=frozenset()):
+    """The skip reason of one shape element for C1, or None when eligible.
+
+    PLAN 2.10: a ``<path>`` (protected containers never reach here); not
+    gradient-owned, not partial paint, no source recovery; the effective
+    fill an explicit ``#rgb``/``#rrggbb``, fill-opacity 1, opacity 1 on the
+    element and every ancestor, no stroke; no transform, clip-path, mask or
+    filter on the chain; the single-subpath rule; and C1's size rule, a
+    traced native bbox side of at least MINIMUM_SIDE_PX.
+    """
+    if _local(node.tag) != "path":
+        return SKIP_NOT_PATH
+    chain = [*ancestors, node]
+    if (any(owner.get("data-avc-gradient-object") is not None for owner in chain)
+            or node.get("data-avc-paint-only-reconstruction") is not None):
+        return SKIP_GRADIENT_OWNED
+    fill = _inherited_property(node, ancestors, "fill")
+    if (node.get("id") in partial_paint
+            or set(_URL_REFERENCE.findall(fill or "")) & set(partial_paint)):
+        return SKIP_PARTIAL_PAINT
+    if any(owner.get("data-avc-source-recovery") is not None for owner in chain):
+        return SKIP_SOURCE_RECOVERY
+    paint = (fill or "").strip().lower()
+    if fill is None or paint in _UNRESOLVED_PAINT:
+        return SKIP_FILL_UNRESOLVED
+    if not _HEX_COLOUR.fullmatch(paint):
+        return SKIP_FILL_NOT_SOLID
+    fill_opacity = _inherited_property(node, ancestors, "fill-opacity")
+    if fill_opacity is not None and not _is_unit_opacity(fill_opacity):
+        return SKIP_TRANSLUCENT
+    if any(value is not None and not _is_unit_opacity(value)
+           for value in (_own_property(owner, "opacity") for owner in chain)):
+        return SKIP_TRANSLUCENT
+    stroke = _inherited_property(node, ancestors, "stroke")
+    if stroke is not None and stroke.strip().lower() != "none":
+        return SKIP_STROKED
+    for name, reason in (("transform", SKIP_TRANSFORMED), ("clip-path", SKIP_CLIPPED),
+                         ("mask", SKIP_MASKED), ("filter", SKIP_FILTERED)):
+        for owner in chain:
+            value = _own_property(owner, name)
+            if value is not None and (name == "transform"
+                                      or value.strip().lower() != "none"):
+                return reason
+    reason = _single_subpath_reason(node.get("d"))
+    if reason is not None:
+        return reason
+    try:
+        outline = element_outline(node, document.native_mapping)
+    except (ValueError, TypeError, IndexError, KeyError):
+        return SKIP_GEOMETRY
+    if len(outline) != 1:
+        return SKIP_GEOMETRY
+    span = outline[0].max(axis=0) - outline[0].min(axis=0)
+    if float(span.min()) < MINIMUM_SIDE_PX:
+        return SKIP_TOO_SMALL
+    return None
+
+
+def _decimal_text(value, decimals):
+    text = f"{value:.{decimals}f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def _shortest_user_number(native, scale, offset=0.0, base=0.0):
+    """Shortest decimal ``u`` (at most EMITTED_MAXIMUM_DECIMALS places, no
+    exponent) with ``scale * (base + u) + offset`` equal to ``native``.
+
+    Equal means within half a unit of the last decimal, mapped to native
+    px, plus float noise, so the longest form always qualifies.
+    """
+    exact = (float(native) - offset) / scale - base
+    tolerance = 0.5 * 10.0 ** -EMITTED_MAXIMUM_DECIMALS * scale + 1e-9
+    for decimals in range(EMITTED_MAXIMUM_DECIMALS + 1):
+        text = _decimal_text(round(exact, decimals), decimals)
+        if abs(scale * (base + float(text)) + offset - float(native)) <= tolerance:
+            return text
+    return _decimal_text(exact, EMITTED_MAXIMUM_DECIMALS)
+
+
+def emit_rect(node, kind, params, mapping, evidence):
+    """The ``ElementEdit`` that turns one path into a ``<rect>`` (PLAN 2.7).
+
+    In place: the tag becomes ``rect``, ``d`` and any refit or earlier
+    regularity claim go, every other attribute stays.  ``x``, ``y``,
+    ``width`` and ``height`` (and for rounded kinds explicit, equal ``rx``
+    and ``ry``) are user units in the shortest decimal that reproduces the
+    native grid value through the document mapping; the far edges are
+    reproduced through ``x + width`` and ``y + height``.  The geometry
+    claims carry the kind, tau and max_dev in native px.  The engine adds
+    the schema claim and, for an element without one, the id.
+    """
+    scale = float(mapping["scale"])
+    tx, ty = (float(value) for value in mapping["translate"])
+    x = _shortest_user_number(params["x0"], scale, tx)
+    y = _shortest_user_number(params["y0"], scale, ty)
+    attributes = {
+        "x": x, "y": y,
+        "width": _shortest_user_number(params["x1"], scale, tx, float(x)),
+        "height": _shortest_user_number(params["y1"], scale, ty, float(y)),
+    }
+    if kind != "rect":
+        radius = _shortest_user_number(params["r"], scale)
+        attributes.update(rx=radius, ry=radius)
+    attributes[SHAPE_CLAIM_ATTRIBUTE] = SHAPE_CLAIM_VALUES[kind]
+    attributes[TOLERANCE_CLAIM_ATTRIBUTE] = f"{float(evidence['tau']):.3f}"
+    attributes[DEVIATION_CLAIM_ATTRIBUTE] = f"{float(evidence['max_dev']):.3f}"
+    remove = tuple(name for name in node.attrib if (
+        name == "d" or name in GEOMETRY_ATTRIBUTES["rect"]
+        or _is_refit_claim(name) or name.startswith(REGULAR_CLAIM_PREFIX)))
+    return ElementEdit(tag="rect", attributes=attributes, remove=remove)
+
+
+def _designer_anchors_saved(node, edit):
+    from svg_postprocess import _designer_path_anchors, rect_designer_anchors
+
+    element = ET.Element(node.tag, dict(node.attrib))
+    edit.apply(element)
+    return (int(_designer_path_anchors(node.get("d") or ""))
+            - int(rect_designer_anchors(element)))
+
+
+def _subtau_protected(row):
+    """True when only PROTECT_SUBTAU_SYSTEMATIC kept this candidate drawn."""
+    decision = row.get("decision") or {}
+    evidence = row.get("evidence") or {}
+    return bool(decision.get("verdict") == VERDICT_KEEP_DRAWN
+                and decision.get("tau") is not None
+                and evidence.get("max_dev") is not None
+                and evidence["max_dev"] <= decision["tau"])
+
+
+def _candidate_row(key, node, row):
+    """One ``candidates[]`` report row of PLAN 2.8."""
+    decision = row.get("decision") or {}
+    evidence = row.get("evidence") or {}
+    result = {
+        "id": node.get("id"), "element_index": key, "kind": row["kind"],
+        "status": row.get("status"),
+        "reason": row.get("reason") or decision.get("reason"),
+        "verdict": decision.get("verdict"), "tau": decision.get("tau"),
+        "ratio": decision.get("ratio"),
+        **{name: evidence.get(name) for name in EVIDENCE_FIELDS},
+        "params": row.get("params"),
+        "traced_distance_px": row.get("traced_distance_px"),
+        "circle_class": bool(row.get("circle_class")),
+        "subtau_protected": _subtau_protected(row),
+    }
+    if row.get("counts"):
+        result["counts"] = row["counts"]
+    if row.get("snap"):
+        snap = row["snap"]
+        result["snap"] = {"params": snap["params"], "grids": snap["grids"],
+                          "verdict": snap["decision"]["verdict"],
+                          "ratio": snap["decision"]["ratio"]}
+    if row.get("status") == "accepted":
+        result.update(final=row["final"], snapped=row["snapped"],
+                      final_verdict=row["final_decision"]["verdict"],
+                      final_ratio=row["final_decision"]["ratio"],
+                      final_max_dev=row["final_evidence"]["max_dev"],
+                      final_traced_distance_px=row["final_traced_distance_px"])
+    return result
+
+
+def _seam_outline(node, mapping):
+    """Closed native polylines of one drawable for seam detection.
+
+    ``path`` and ``rect`` use ``element_outline``; circles, ellipses and
+    polygons are sampled here.  Returns None for anything else.
+    """
+    import numpy as np
+
+    tag = _local(node.tag)
+    if tag in ("path", "rect"):
+        return element_outline(node, mapping)
+    scale = float(mapping["scale"])
+    tx, ty = (float(value) for value in mapping["translate"])
+    if tag in ("circle", "ellipse"):
+        cx = _number_attribute(node, "cx", 0)
+        cy = _number_attribute(node, "cy", 0)
+        if tag == "circle":
+            rx = ry = abs(_number_attribute(node, "r"))
+        else:
+            rx = abs(_number_attribute(node, "rx"))
+            ry = abs(_number_attribute(node, "ry"))
+        rx, ry = rx * scale, ry * scale
+        if not (rx > 0 and ry > 0):
+            return None
+        count = max(16, int(math.ceil(2 * math.pi * max(rx, ry)
+                                      / OUTLINE_SAMPLE_STEP_PX)))
+        angles = 2 * math.pi * np.arange(count) / count
+        return (np.column_stack((scale * cx + tx + rx * np.cos(angles),
+                                 scale * cy + ty + ry * np.sin(angles))),)
+    if tag in ("polygon", "polyline"):
+        numbers = [float(value) for value in
+                   _POINT_NUMBER.findall(node.get("points") or "")]
+        points = np.asarray(numbers[:len(numbers) // 2 * 2],
+                            dtype=np.float64).reshape(-1, 2)
+        if len(points) < 3:
+            return None
+        return (_resample_closed(points * scale + [tx, ty],
+                                 OUTLINE_SAMPLE_STEP_PX),)
+    return None
+
+
+def _seam_sides(polyline, flags, final):
+    """Sides of ``final`` (x0, y0, x1, y1) along the seam runs of ``flags``.
+
+    Runs are circular stretches of flagged samples at least
+    SEAM_MINIMUM_RUN_PX long.  Each sample of a run belongs to the nearest
+    side of the candidate; a side counts when at least SEAM_MINIMUM_RUN_PX
+    of samples belong to it.  A run that gives no side (it hugs a corner)
+    is reported as SEAM_CORNER.
+    """
+    import numpy as np
+
+    count = len(flags)
+    if not count or not flags.any():
+        return set()
+    closed = np.vstack((polyline, polyline[:1]))
+    spacing = float(np.hypot(*np.diff(closed, axis=0).T).sum()) / count
+    minimum = max(1, int(math.ceil(SEAM_MINIMUM_RUN_PX / max(spacing, 1e-9))))
+    if flags.all():
+        selected = np.ones(count, dtype=bool)
+    else:
+        order = np.roll(np.arange(count), -int(np.flatnonzero(~flags)[0]))
+        rolled = flags[order]
+        chosen = np.zeros(count, dtype=bool)
+        start = None
+        for index in range(count + 1):
+            value = bool(rolled[index]) if index < count else False
+            if value and start is None:
+                start = index
+            elif not value and start is not None:
+                if index - start >= minimum:
+                    chosen[start:index] = True
+                start = None
+        selected = np.zeros(count, dtype=bool)
+        selected[order] = chosen
+    if not selected.any():
+        return set()
+    points = polyline[selected]
+    names = ("x0", "y0", "x1", "y1")
+    nearest = np.argmin(np.column_stack((
+        np.abs(points[:, 0] - final["x0"]), np.abs(points[:, 1] - final["y0"]),
+        np.abs(points[:, 0] - final["x1"]), np.abs(points[:, 1] - final["y1"]))),
+        axis=1)
+    sides = {names[index] for index in range(4)
+             if np.count_nonzero(nearest == index) >= minimum}
+    return sides or {SEAM_CORNER}
+
+
+def seam_partners(document, accepted):
+    """``{key: {partner key: sides}}`` for every accepted element.
+
+    ``accepted`` maps element keys to ``(evidence, assessment)``.  A partner
+    is another shape whose outline lies within SEAM_COINCIDENCE_PX of at
+    least SEAM_MINIMUM_RUN_PX of the element's traced outline; ``sides``
+    names the accepted candidate's sides along it.  Shapes whose outline or
+    native bound the stage cannot read (a transform, an unsupported value)
+    are left to the guards.
+    """
+    import numpy as np
+
+    mapping = document.native_mapping
+    others = []
+    for key, node, ancestors in document.shapes():
+        if any(owner.get("transform") is not None for owner in [*ancestors, node]):
+            continue
+        bounds = document.native_bounds(key)
+        if bounds is not None:
+            others.append((key, node, bounds))
+    outlines = {}
+
+    def outline_of(key, node):
+        if key not in outlines:
+            try:
+                polylines = _seam_outline(node, mapping) or ()
+            except (ValueError, TypeError, IndexError, KeyError):
+                polylines = ()
+            outlines[key] = [np.asarray(item, dtype=np.float64)
+                             for item in polylines if len(item) >= 3]
+        return outlines[key]
+
+    partners = {}
+    for key, (evidence, assessment) in sorted(accepted.items()):
+        final = assessment["selected"]["final"]
+        traced = [np.asarray(item, dtype=np.float64) for item in evidence.traced]
+        every = np.vstack(traced)
+        box = (float(every[:, 0].min()) - SEAM_COINCIDENCE_PX,
+               float(every[:, 1].min()) - SEAM_COINCIDENCE_PX,
+               float(every[:, 0].max()) + SEAM_COINCIDENCE_PX,
+               float(every[:, 1].max()) + SEAM_COINCIDENCE_PX)
+        found = {}
+        for other, node, bounds in others:
+            if other == key or not _intersects(box, bounds):
+                continue
+            polylines = outline_of(other, node)
+            if not polylines:
+                continue
+            sides = set()
+            for polyline in traced:
+                distance = np.full(len(polyline), np.inf)
+                for outline in polylines:
+                    _arc, signed, _total = _project_closed(polyline, outline)
+                    distance = np.minimum(distance, np.abs(signed))
+                sides |= _seam_sides(polyline, distance <= SEAM_COINCIDENCE_PX,
+                                     final)
+            if sides:
+                found[other] = frozenset(sides)
+        partners[key] = found
+    return partners
+
+
+def _seam_problem(members, partners, reassessed):
+    """Why a seam class cannot move together, or None (PLAN 2.5 seams).
+
+    Every member must still ACCEPT with its seam sides snapped to the
+    integer grid, and partners must share each seam coordinate exactly.
+    """
+    for key in members:
+        selected = reassessed[key]["selected"]
+        if selected is None or selected.get("circle_class"):
+            return REASON_SEAM_CLASS
+        sides = set().union(*partners[key].values())
+        if SEAM_CORNER in sides:
+            return REASON_SEAM_SHARED
+        grids = (selected.get("snap") or {}).get("grids") or {}
+        if not selected.get("snapped") or any(
+                grids.get(side) != SEAM_GRID_PX for side in sides):
+            return REASON_SEAM_GRID
+    for key in members:
+        final = reassessed[key]["selected"]["final"]
+        for other, sides in partners[key].items():
+            other_final = reassessed[other]["selected"]["final"]
+            theirs = partners[other].get(key, frozenset())
+            for axis in (("x0", "x1"), ("y0", "y1")):
+                mine = [side for side in sides if side in axis]
+                their = [side for side in theirs if side in axis]
+                if bool(mine) != bool(their) or any(
+                        final[side] != other_final[partner]
+                        for side in mine for partner in their):
+                    return REASON_SEAM_SHARED
+    return None
+
+
+class RectFamilyGenerator:
+    """C1: sharp rectangles, equal-radius rounded rectangles and stadiums.
+
+    ``propose(document)`` judges every eligible path with the evidence
+    engine, simplest kind first (``assess_rect_family``).  An accepted
+    candidate becomes a ``<rect>`` edit (``emit_rect``); elements whose
+    outlines meet on a seam form one sub-change with the most conservative
+    of their statistics, or none moves; a circle-class winner is left to
+    C3 (``deferred_circle_class``, no hint).  When no candidate is accepted
+    or kept drawn, the undecidable candidate with the smallest
+    ``max_dev / tau`` within HINT_MAXIMUM_RATIO becomes a render-neutral
+    ``data-avc-regular-hint`` in the exact sub-transaction.
+    """
+
+    name = RECT_FAMILY_GENERATOR
+
+    def __init__(self, *, partial_paint_ids=()):
+        self.partial_paint = frozenset(str(item) for item in partial_paint_ids or ()
+                                       if item)
+
+    def propose(self, document):
+        proposal = Proposal()
+        eligible = collections.Counter()
+        accepted = {}
+        for key, node, ancestors in document.shapes():
+            reason = rect_family_ineligibility(document, key, node, ancestors,
+                                               self.partial_paint)
+            if reason is not None:
+                eligible[reason] += 1
+                continue
+            document.check_stop()
+            try:
+                evidence = edge_points(document, key)
+            except ValueError as exc:
+                eligible[SKIP_EVIDENCE] += 1
+                proposal.candidates.append({
+                    "id": node.get("id"), "element_index": key, "kind": None,
+                    "status": SKIP_EVIDENCE, "reason": str(exc)[:200]})
+                continue
+            assessment = assess_rect_family(evidence)
+            rows = [_candidate_row(key, node, row)
+                    for row in assessment["candidates"]]
+            proposal.candidates.extend(rows)
+            selected = assessment["selected"]
+            if selected is not None and selected.get("circle_class"):
+                eligible[SKIP_CIRCLE_CLASS] += 1
+                for row in rows:
+                    if row["kind"] == selected["kind"]:
+                        row.update(status=SKIP_CIRCLE_CLASS,
+                                   reason=SKIP_CIRCLE_CLASS)
+                continue
+            eligible[ELIGIBLE] += 1
+            if selected is not None:
+                accepted[key] = (evidence, assessment)
+            else:
+                self._not_accepted(proposal, key, node, assessment)
+        self._accepted(proposal, document, accepted)
+        proposal.eligible = dict(eligible)
+        return proposal
+
+    def _not_accepted(self, proposal, key, node, assessment):
+        """Kept-drawn, undecidable and hint rows of one element."""
+        decided = [row for row in assessment["candidates"] if row.get("decision")]
+        keeps = [row for row in decided
+                 if row["decision"]["verdict"] == VERDICT_KEEP_DRAWN]
+        if keeps:
+            proposal.kept_drawn.append({
+                "id": node.get("id"), "element_index": key,
+                "kinds": [row["kind"] for row in keeps],
+                "reason": REASON_SYSTEMATIC_DEVIATION,
+                "subtau_protected": all(_subtau_protected(row) for row in keeps)})
+            return
+        undecided = [row for row in decided
+                     if row["decision"]["verdict"] == VERDICT_UNDECIDABLE]
+        rejected = [row for row in assessment["candidates"]
+                    if row.get("status") == "rejected"]
+        if not undecided and not rejected:
+            return          # no rect-family candidate came near the trace
+        hint = None
+        if undecided:
+            best = min(undecided, key=lambda row: (
+                math.inf if row["decision"]["ratio"] is None
+                else row["decision"]["ratio"], RECT_FAMILY_KINDS.index(row["kind"])))
+            reason, ratio = best["decision"]["reason"], best["decision"]["ratio"]
+            if (ratio is not None and ratio <= HINT_MAXIMUM_RATIO
+                    and not best.get("circle_class")):
+                hint = HINT_CLAIM_VALUES[best["kind"]]
+        else:
+            best = rejected[0]
+            reason, ratio = REASON_ROUNDING_NOT_ACCEPTED, None
+        proposal.undecidable.append({
+            "id": node.get("id"), "element_index": key, "kind": best["kind"],
+            "reason": reason, "ratio": ratio, "hint": hint})
+        if hint is None:
+            return
+        proposal.hints.append({
+            "id": node.get("id"), "element_index": key, "kind": hint,
+            "candidate_kind": best["kind"], "reason": reason, "ratio": ratio,
+            "text": HINT_TEXTS[hint], "written": False})
+        proposal.sub_changes.append(SubChange(
+            kind=HINT_KIND, exact=True,
+            edits={key: ElementEdit(attributes={HINT_CLAIM_ATTRIBUTE: hint})},
+            record={"generator": self.name, "hint": hint,
+                    "candidate_kind": best["kind"], "reason": reason,
+                    "ratio": ratio}))
+
+    def _accepted(self, proposal, document, accepted):
+        """Sub-changes of the accepted elements, seam classes together."""
+        if not accepted:
+            return
+        partners = seam_partners(document, accepted)
+        parent = {key: key for key in accepted}
+
+        def find(key):
+            while parent[key] != key:
+                parent[key] = parent[parent[key]]
+                key = parent[key]
+            return key
+
+        for key, found in partners.items():
+            for other in found:
+                if other in accepted:
+                    first, second = find(key), find(other)
+                    if first != second:
+                        parent[max(first, second)] = min(first, second)
+        classes = {}
+        for key in sorted(accepted):
+            classes.setdefault(find(key), []).append(key)
+        for members in sorted(classes.values()):
+            outside = {key: sorted(other for other in partners[key]
+                                   if other not in accepted) for key in members}
+            if any(outside.values()):
+                for key in members:
+                    self._seam_blocked(
+                        proposal, document, key, accepted[key][1],
+                        REASON_SEAM_PARTNER if outside[key] else REASON_SEAM_CLASS,
+                        sorted(partners[key]))
+                continue
+            if len(members) == 1:
+                key = members[0]
+                proposal.sub_changes.append(self._sub_change(
+                    document, [(key, accepted[key][1]["selected"])]))
+                continue
+            reassessed = {}
+            for key in members:
+                sides = sorted(side for found in partners[key].values()
+                               for side in found if side != SEAM_CORNER)
+                reassessed[key] = assess_rect_family(
+                    accepted[key][0], seam_edges=tuple(sorted(set(sides))))
+            reason = _seam_problem(members, partners, reassessed)
+            if reason is not None:
+                for key in members:
+                    self._seam_blocked(proposal, document, key, accepted[key][1],
+                                       reason, sorted(partners[key]))
+                continue
+            proposal.sub_changes.append(self._sub_change(
+                document, [(key, reassessed[key]["selected"]) for key in members],
+                partners={key: {str(other): sorted(sides)
+                                for other, sides in partners[key].items()}
+                          for key in members}))
+
+    @staticmethod
+    def _seam_blocked(proposal, document, key, assessment, reason, partners):
+        node = document.nodes[key]
+        proposal.undecidable.append({
+            "id": node.get("id"), "element_index": key,
+            "kind": assessment["selected"]["kind"], "reason": reason,
+            "ratio": assessment["selected"]["final_decision"]["ratio"],
+            "hint": None,
+            "seam_partners": [{"element_index": other,
+                               "id": document.nodes[other].get("id")}
+                              for other in partners]})
+
+    def _sub_change(self, document, members, partners=None):
+        """One sub-change: a single element, or a seam class as a whole.
+
+        A seam class is judged on its most conservative statistics (lowest
+        f_valid, w and sigma, highest max_dev and A3), so G1 accepts it only
+        when every member's own profile would ACCEPT.
+        """
+        mapping = document.native_mapping
+        edits, kinds, records, saved = {}, {}, [], 0
+        for key, row in members:
+            node = document.nodes[key]
+            evidence = dict(row["final_evidence"])
+            edit = emit_rect(node, row["kind"], row["final"], mapping, evidence)
+            edits[key] = edit
+            kinds[key] = SHAPE_CLAIM_VALUES[row["kind"]]
+            saved += _designer_anchors_saved(node, edit)
+            records.append({
+                "element_index": key, "id": node.get("id"), "kind": row["kind"],
+                "final": row["final"], "snapped": row["snapped"],
+                "grids": (row.get("snap") or {}).get("grids"),
+                "evidence": evidence, "decision": row["final_decision"],
+                "traced_distance_px": row["final_traced_distance_px"]})
+        if len(members) == 1:
+            kind = kinds[members[0][0]]
+            evidence = dict(members[0][1]["final_evidence"])
+        else:
+            kind = SEAM_CLASS_KIND
+            finals = [row["final_evidence"] for _key, row in members]
+            evidence = {"f_valid": min(item["f_valid"] for item in finals),
+                        "sigma": min(item["sigma"] for item in finals),
+                        "w": min(item["w"] for item in finals),
+                        "max_dev": max(item["max_dev"] for item in finals),
+                        "A3": max(item["A3"] for item in finals)}
+        record = {"generator": self.name, "members": records,
+                  "member_kinds": kinds}
+        if partners is not None:
+            record["seam_partners"] = partners
+        return SubChange(kind=kind, edits=edits, evidence=evidence,
+                         designer_anchors_saved=saved, record=record)
 
 
 # --------------------------------------------------------------------------
@@ -1087,6 +3027,7 @@ class _Engine:
             name = str(getattr(generator, "name", type(generator).__name__))
             document = Document(self.context.original_bytes, self.mapping,
                                 self.source, self.reference, self.context.paper)
+            document.check_stop = self.check_stop
             proposed = generator.propose(document)
             proposal = (proposed if isinstance(proposed, Proposal)
                         else Proposal(sub_changes=list(proposed or ())))
@@ -1207,8 +3148,10 @@ class _Engine:
                 for key in members}
         kinds = {}
         for _index, _name, change in active:
+            # A seam-class sub-change names each member's own kind.
+            member_kinds = (change.record or {}).get("member_kinds") or {}
             for key, edit in change.edits.items():
-                kinds.setdefault(key, str(change.kind))
+                kinds.setdefault(key, str(member_kinds.get(key, change.kind)))
                 try:
                     edit.apply(work[key])
                 except (TypeError, ValueError, AttributeError) as exc:
@@ -1901,30 +3844,50 @@ class _Engine:
             })
 
     def commit(self, candidate, kept, *, status, reason, restored=()):
+        """Write the candidate; report geometry commits and written hints.
+
+        ``committed[]`` holds the elements whose geometry changed, each with
+        the canonical geometry digest designer_quality's shape-regularity
+        gate checks; a hint only marks its ``hints[]`` row as written, with
+        the element's final id.
+        """
+        from designer_quality import regular_shape_geometry_identity
         from svg_postprocess import atomic_replace_bytes
 
         if candidate == self.context.original_bytes:
             self.report.update(status="no_change", reason="candidate_equals_input")
             return
         atomic_replace_bytes(self.context.svg_path, candidate)
-        self.report.update(status=status, reason=reason)
         nodes = list(ET.fromstring(candidate).iter())
         units = ([self.exact_unit] if self.exact_unit is not None
                  and self.exact_unit.accepted else []) + list(kept)
+        hinted = {}
         for unit in units:
             unit.record["outcome"] = "committed"
             for key in sorted(unit.states):
                 node = nodes[key]
+                if unit.kinds.get(key) == HINT_KIND:
+                    hinted[key] = node.get("id")
+                    continue
                 self.report["committed"].append({
                     "id": node.get("id"), "element_index": key,
                     "transaction": unit.index, "exact": unit.exact,
                     "kind": unit.kinds.get(key),
                     "tag_before": self.original_tags[key],
                     "tag_after": _local(node.tag),
+                    "geometry_sha256": regular_shape_geometry_identity(
+                        node)["geometry_sha256"],
                     "maximum_deviation_ratio": unit.ratio,
                     "claims": {name: value for name, value in node.attrib.items()
                                if name.startswith(REGULAR_CLAIM_PREFIX)},
                 })
+        for row in self.report["hints"]:
+            key = row.get("element_index")
+            if key in hinted and nodes[key].get(HINT_CLAIM_ATTRIBUTE) == row.get("kind"):
+                row.update(id=hinted[key], written=True)
+        if not self.report["committed"] and hinted:
+            reason = reason or "hints_only"
+        self.report.update(status=status, reason=reason)
         for unit in restored:
             unit.record["outcome"] = "dropped_by_subset_search"
             self.guard_entries(unit, dropped=True,
@@ -2035,6 +3998,9 @@ def attempt_shape_regularization(svg_path, source_png, reference_png, *,
         for transaction in report["transactions"]:
             if transaction.get("outcome") == "committed":
                 transaction["outcome"] = "restored_after_error"
+        for row in report["hints"]:
+            if row.get("written"):
+                row.update(written=False, restored_after_error=True)
     finally:
         if original_bytes is not None and (
                 report.get("status") not in COMMITTED_STATUSES):
@@ -2055,10 +4021,17 @@ def attempt_shape_regularization(svg_path, source_png, reference_png, *,
 
 __all__ = [
     "CLAIM_SCHEMA", "DEFAULT_CAPS", "DEFAULT_GENERATORS", "Document",
-    "EXACT_STAGE_NAME", "ElementEdit", "GUARD_KEYS", "LEVEL",
-    "MAXIMUM_SECONDS", "Proposal", "SCHEMA", "STAGE_NAME", "STATUSES",
-    "StageContext", "SubChange", "attempt_shape_regularization",
-    "check_dom_invariants", "decide", "guard_policy", "native_length_to_user",
-    "native_mapping_record", "native_to_user", "new_report", "tolerance",
-    "tolerance_policy", "user_to_native",
+    "EXACT_STAGE_NAME", "EdgeEvidence", "ElementEdit", "GEOMETRY_CLAIMS",
+    "GUARD_KEYS", "LEVEL", "MAXIMUM_SECONDS", "Proposal", "RECT_FAMILY_KINDS",
+    "RectFamilyGenerator", "SCHEMA", "SOURCE_EVIDENCE_CLAIMS", "STAGE_NAME",
+    "STATUSES", "StageContext", "SubChange",
+    "assess_rect_family", "attempt_shape_regularization",
+    "check_dom_invariants", "decide", "edge_points", "edge_profile",
+    "element_outline", "emit_rect", "engine_policy", "fit_rect_family",
+    "guard_policy", "is_circle_class", "native_length_to_user",
+    "native_mapping_record", "native_to_user", "new_report",
+    "partial_paint_ids", "profile_evidence", "rect_family_ineligibility",
+    "rect_family_outline", "rect_family_params", "round_rect_family",
+    "seam_partners", "snap_rect_family", "snap_value", "tolerance",
+    "tolerance_policy", "traced_distance", "user_to_native",
 ]

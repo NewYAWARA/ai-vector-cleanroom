@@ -318,6 +318,27 @@ class ShapeRegularizationBindingTests(unittest.TestCase):
         self.assertEqual(check["maximum_allowed_detail_p10_drop"], 1.0)
         self.assertFalse(check["before_scores_reused"])
 
+    def test_binding_passes_the_rect_family_generator(self):
+        import shape_regularization_stage as stage
+        captured = {}
+
+        def capture(svg_path, source_png, reference_png, **kwargs):
+            captured.update(kwargs)
+            return {"schema": stage.SCHEMA, "status": "no_candidates"}
+
+        self._bind(capture)
+        generators = captured["generators"]
+        self.assertEqual(len(generators), 1)
+        self.assertIsInstance(generators[0], stage.RectFamilyGenerator)
+        self.assertEqual(generators[0].partial_paint, frozenset())
+        # Paths a partial-paint gradient owns are excluded by id.
+        self.stats.gradient_info = [{"id": "gradient-1", "validation": {"geometry": {
+            "source_paint_only": {"partial_selection": True,
+                                  "drawable_records": [{"id": "path-7"}]}}}}]
+        self._bind(capture)
+        self.assertEqual(captured["generators"][0].partial_paint,
+                         frozenset({"gradient-1", "path-7"}))
+
     def test_binding_reuses_the_callers_score_of_the_same_bytes_only(self):
         import shape_regularization_stage as stage
         captured = {}
@@ -414,8 +435,13 @@ class ExistingLevelsAndRegularIdentityTests(unittest.TestCase):
                     cls.source, root / level, level, progress=events.append)
                 cls.progress[level] = events
         events = []
-        cls.results["regular"] = convert(
-            cls.source, root / "regular", "regular", progress=events.append)
+        # T0.5 compares the stage shell without generators with the
+        # conservative level; C1's generator is covered by its own tests.
+        with mock.patch.object(vector_cleanroom,
+                               "_shape_regularization_generators",
+                               return_value=()):
+            cls.results["regular"] = convert(
+                cls.source, root / "regular", "regular", progress=events.append)
         cls.progress["regular"] = events
 
     @classmethod

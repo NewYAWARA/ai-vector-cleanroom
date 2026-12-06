@@ -1575,6 +1575,48 @@ def _final_element_geometry_identity(element: ET.Element) -> dict[str, Any]:
     return result
 
 
+# SVG geometry attributes of each element kind the shape-regularity gate
+# digests; ``transform`` is added for every kind.
+_REGULAR_GEOMETRY_PARAMETERS = {
+    "path": ("d",),
+    "rect": ("x", "y", "width", "height", "rx", "ry"),
+    "circle": ("cx", "cy", "r"),
+    "ellipse": ("cx", "cy", "rx", "ry"),
+    "line": ("x1", "y1", "x2", "y2"),
+    "polyline": ("points",),
+    "polygon": ("points",),
+}
+
+
+def regular_shape_geometry_identity(element: ET.Element) -> dict[str, Any]:
+    """Canonical geometry digest of one regularized element.
+
+    Built like ``_final_element_geometry_identity``: canonical JSON of the
+    element kind, its id and its SVG geometry attributes.  The
+    shape-regularization stage records it for every committed element and
+    ``_shape_regularity_gate`` recomputes it on the final SVG, so a later
+    geometry edit cannot keep the stage's claims.
+    """
+    kind = _local(element.tag)
+    identifier = str(element.get("id") or "")
+    names = _REGULAR_GEOMETRY_PARAMETERS.get(kind, ()) + ("transform",)
+    parameters = {name: element.get(name) for name in names
+                  if element.get(name) is not None}
+    canonical = json.dumps({
+        "element": kind,
+        "id": identifier,
+        "parameters": parameters,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {
+        "element": kind,
+        "id": identifier,
+        "parameters": parameters,
+        "geometry_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "geometry_digest_scope": (
+            "canonical_json_element_id_and_svg_geometry_attributes"),
+    }
+
+
 def _optimizer_detail_contract_failures(detail: Mapping[str, Any]) -> list[str]:
     failures: list[str] = []
     objective = detail.get("lexicographic_objective")
@@ -2952,7 +2994,10 @@ def audit_designer_quality(
         elif value:
             stroke_gate["reasons"].append("complex_stroke_caps_need_source_review")
     topology_gate = _source_topology_gate(proposal or {}, svg_sha256)
+    shape_gate = _shape_regularity_gate(root, proposal or {})
     gate_statuses = [gradient_gate["status"], curve_gate["status"], stroke_gate["status"], topology_gate["status"]]
+    if shape_gate is not None:
+        gate_statuses.append(shape_gate["status"])
     if "failed" in gate_statuses:
         readiness = "manual_rework_required"
     elif "manual_review" in gate_statuses:
@@ -2992,8 +3037,142 @@ def audit_designer_quality(
             "curve economy. Final semantic correctness remains a designer decision."
         ),
     }
+    if shape_gate is not None:
+        # Only runs whose opt-in stage committed a record or left a
+        # regularity claim carry this key.
+        result["shape_regularity_gate"] = shape_gate
     # Fail early during development if a future edit leaks NaN or an XML object.
     json.dumps(result, ensure_ascii=False, allow_nan=False)
+    return result
+
+
+# Shape-regularization claims (PLAN 2.7): geometry claims describe the
+# emitted geometry; the hint and verdict describe the source.
+_REGULAR_CLAIM_PREFIX = "data-avc-regular-"
+_REGULAR_GEOMETRY_CLAIMS = (
+    "data-avc-regular-shape", "data-avc-regular-edits",
+    "data-avc-regular-tolerance-px", "data-avc-regular-max-deviation-px")
+_REGULAR_HINT_CLAIM = "data-avc-regular-hint"
+_REGULAR_VERDICT_CLAIM = "data-avc-regular-verdict"
+_REGULAR_SCHEMA_CLAIM = "data-avc-regular-schema"
+_REGULAR_CLAIM_SCHEMA = "shape-regularization/v1"
+_REGULAR_KNOWN_CLAIMS = frozenset(_REGULAR_GEOMETRY_CLAIMS + (
+    _REGULAR_HINT_CLAIM, _REGULAR_VERDICT_CLAIM, _REGULAR_SCHEMA_CLAIM))
+# Report rows a ``-verdict`` value must match.
+_REGULAR_VERDICT_ROWS = {"keep-drawn": "kept_drawn", "undecidable": "undecidable"}
+_MAXIMUM_REGULARITY_MISMATCHES = 50
+
+
+def _shape_regularity_gate(root, proposal):
+    """Regularity claims in the SVG must match the stage report.
+
+    Present only when the run recorded a ``shape_regularization`` stage and
+    either the stage committed a record or an element carries a regularity
+    claim; otherwise None, so reports of the other geometry levels, and of
+    a ``regular`` run whose stage wrote nothing (PLAN T0.5), keep their
+    keys.  Every element with a geometry claim needs one committed record with its
+    id, tag, claim values and canonical geometry digest
+    (``regular_shape_geometry_identity``); every ``-hint`` a written hint
+    row, and every ``-verdict`` a kept-drawn or undecidable row, with its id
+    and kind; every committed record an element that still carries its
+    claims.  A mismatch, or a claim without a record, gives
+    ``manual_review``: no stale claim can pass as stage evidence.
+    """
+    enhancements = proposal.get("editability_enhancements") if isinstance(
+        proposal, Mapping) else None
+    stages = enhancements.get("stages") if isinstance(enhancements, Mapping) else None
+    if not isinstance(stages, Mapping) or "shape_regularization" not in stages:
+        return None
+    report = stages["shape_regularization"]
+    result = {"status": "passed", "scope": "shape_regularization_claims",
+              "reasons": []}
+    if not isinstance(report, Mapping):
+        result.update(status="manual_review",
+                      reasons=["shape_regularization_report_invalid"])
+        return result
+
+    def rows(name):
+        value = report.get(name)
+        return ([row for row in value if isinstance(row, Mapping)]
+                if isinstance(value, list) else [])
+
+    committed: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows("committed"):
+        if row.get("id"):
+            committed.setdefault(str(row["id"]), []).append(row)
+    hints = {(str(row.get("id")), str(row.get("kind"))) for row in rows("hints")
+             if row.get("written") is True}
+    verdicts = {(str(row.get("id")), verdict)
+                for verdict, name in _REGULAR_VERDICT_ROWS.items()
+                for row in rows(name)}
+    mismatches: list[dict[str, Any]] = []
+    matched: set[str] = set()
+    claimed_elements = geometry_elements = evidence_elements = 0
+    for element in root.iter():
+        claims = {name: value for name, value in element.attrib.items()
+                  if name.startswith(_REGULAR_CLAIM_PREFIX)}
+        if not claims:
+            continue
+        claimed_elements += 1
+        identifier = str(element.get("id") or "")
+        problems = []
+        if set(claims) - _REGULAR_KNOWN_CLAIMS:
+            problems.append("unknown_regularity_claim")
+        if claims.get(_REGULAR_SCHEMA_CLAIM, _REGULAR_CLAIM_SCHEMA) != (
+                _REGULAR_CLAIM_SCHEMA):
+            problems.append("claim_schema_mismatch")
+        geometry = {name: claims[name] for name in _REGULAR_GEOMETRY_CLAIMS
+                    if name in claims}
+        if geometry:
+            geometry_elements += 1
+            records = committed.get(identifier, []) if identifier else []
+            if not records:
+                problems.append("geometry_claim_without_committed_record")
+            elif len(records) > 1:
+                problems.append("committed_record_ambiguous")
+            else:
+                record = records[0]
+                matched.add(identifier)
+                identity = regular_shape_geometry_identity(element)
+                if record.get("tag_after") != identity["element"]:
+                    problems.append("committed_tag_mismatch")
+                if record.get("geometry_sha256") != identity["geometry_sha256"]:
+                    problems.append("committed_geometry_mismatch")
+                recorded = record.get("claims")
+                recorded = recorded if isinstance(recorded, Mapping) else {}
+                if {name: recorded[name] for name in _REGULAR_GEOMETRY_CLAIMS
+                        if name in recorded} != geometry:
+                    problems.append("committed_claims_mismatch")
+        if _REGULAR_HINT_CLAIM in claims:
+            evidence_elements += 1
+            if (identifier, str(claims[_REGULAR_HINT_CLAIM])) not in hints:
+                problems.append("hint_without_report_entry")
+        if _REGULAR_VERDICT_CLAIM in claims:
+            evidence_elements += 1
+            if (identifier, str(claims[_REGULAR_VERDICT_CLAIM])) not in verdicts:
+                problems.append("verdict_without_report_entry")
+        if problems:
+            mismatches.append({"id": identifier or None,
+                               "tag": _local(element.tag), "reasons": problems})
+    if not claimed_elements and not rows("committed"):
+        # Nothing the stage wrote is left to check, as for a stage without
+        # generators: the report keeps the conservative level's keys.
+        return None
+    missing = sorted(set(committed) - matched)
+    reasons = sorted({reason for item in mismatches for reason in item["reasons"]})
+    if missing:
+        reasons.append("committed_record_without_claimed_element")
+    result.update(
+        status="manual_review" if reasons else "passed",
+        reasons=reasons,
+        stage_status=report.get("status"),
+        committed_records=sum(len(items) for items in committed.values()),
+        geometry_claim_elements=geometry_elements,
+        source_evidence_claim_elements=evidence_elements,
+        mismatches=mismatches[:_MAXIMUM_REGULARITY_MISMATCHES],
+        committed_ids_without_claimed_element=missing[
+            :_MAXIMUM_REGULARITY_MISMATCHES],
+    )
     return result
 
 

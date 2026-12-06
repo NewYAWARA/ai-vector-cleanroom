@@ -87,8 +87,8 @@
     },
     {
       "path": "auto_prepare.py",
-      "sha256": "B2F08F4258ECC9DDD740822C2101C1DEFAB5CF76171E03F816359554D3D6CE39",
-      "size": 37495
+      "sha256": "E50EA80DC9CC9443571DB7755BA959B7140B04E82F4CC1CF0FBC0A95641F9877",
+      "size": 37824
     },
     {
       "path": "clean.bat",
@@ -132,8 +132,8 @@
     },
     {
       "path": "designer_handoff.py",
-      "sha256": "02FA5B102F4417C0CD5563BCC824673784F34F3EF7950ED808B8D0F4134DD548",
-      "size": 42818
+      "sha256": "F9DBDD7FF7DEF8E53D281B2E409E7690E95E286AE9E3C9237B4DAFC867509308",
+      "size": 44275
     },
     {
       "path": "designer_ops_audit.py",
@@ -142,8 +142,8 @@
     },
     {
       "path": "designer_quality.py",
-      "sha256": "E9006894C7209D0F4D5EB1EB6C5EECA913C138E67CC6A31EE96D6827C868352D",
-      "size": 151254
+      "sha256": "549C3C21F59A56C0597E47E4B39CDE4FB02554C66CDD9BC393264C43F4101FD6",
+      "size": 159690
     },
     {
       "path": "docs/USER_GUIDE.en.md",
@@ -247,8 +247,8 @@
     },
     {
       "path": "local_refine.py",
-      "sha256": "579ABD1D7DFD963FDB699FB02F8CD87BEAF03022D8767BCA185B9738117792F7",
-      "size": 25943
+      "sha256": "1E5A50762BE6F41CA8584887A00429B52854ABB9DA8C08D688896B7FCA035F2D",
+      "size": 26972
     },
     {
       "path": "native_geometry_contract.py",
@@ -297,8 +297,8 @@
     },
     {
       "path": "release/package_source_beta6.py",
-      "sha256": "B8F7454551F24566EC7A31C05D833E9E8E8FB4958C2C29ABFFE120CB8A90B26C",
-      "size": 25139
+      "sha256": "B0BE530907F1843409CD74DB366318FD2E3DADAA3AEE7C9A25BCC6FF4C06E53D",
+      "size": 25186
     },
     {
       "path": "requirements-preview.txt",
@@ -337,8 +337,8 @@
     },
     {
       "path": "shape_regularization_stage.py",
-      "sha256": "C53537D791A7A5A9CBA2C8D9F4C37CA296B10C9434E3AB5E10832100CBC16CBB",
-      "size": 91070
+      "sha256": "E9DFFB775E18B393B78B6F132680A3E79E2611349BC2FF59D29CB961E2C352B5",
+      "size": 180389
     },
     {
       "path": "source_boundary_evidence.py",
@@ -362,8 +362,8 @@
     },
     {
       "path": "source_gradient_primitive.py",
-      "sha256": "8B5426E24E2946CA5EA2A6F29D8CA31B3DA9419CD17E0C0A32CE33C4BF654D40",
-      "size": 39091
+      "sha256": "23FA0D00C51721761A1E6DA1D15D839C11B4807AF66215FB145AFC921A0B3BAF",
+      "size": 40786
     },
     {
       "path": "source_light_cleanup.py",
@@ -747,8 +747,8 @@
     },
     {
       "path": "tests/test_local_refine.py",
-      "sha256": "148C5BBFC8586CDF4F965842AC1E2110BE44CBEA5E965624643BEBB6588D08A2",
-      "size": 16047
+      "sha256": "F09EBB95C646130F23FD71798DE84EF92AFB3609255111DF7358276367A45E35",
+      "size": 20551
     },
     {
       "path": "tests/test_native_geometry_contract.py",
@@ -802,13 +802,18 @@
     },
     {
       "path": "tests/test_shape_regularization_level.py",
-      "sha256": "412750B89ECA9C040B41DC6DA62EEED29E4B95D0B0BB065E4B57658E51721356",
-      "size": 29824
+      "sha256": "EAA29B84BF01AD8A60F7FCA729F83553D838B36A22E8F0449B0FA0DF644DCD87",
+      "size": 31154
+    },
+    {
+      "path": "tests/test_shape_regularization_rect.py",
+      "sha256": "C7333FAD56E02D8EB0113E8F1C36E0FE598FF2E09FBF92F52BDE67EC5D9D622A",
+      "size": 100144
     },
     {
       "path": "tests/test_shape_regularization_stage.py",
-      "sha256": "E8491E4AC73156676676E5F58605DA2AC4551CBBE0BAF6EF324C9E621173E369",
-      "size": 66461
+      "sha256": "3DAFFA53A4962CA37BACF205187A0B1F9AFF6815FFB87C1F0C597E7B941D1B4C",
+      "size": 66819
     },
     {
       "path": "tests/test_source_boundary_evidence.py",
@@ -937,8 +942,8 @@
     },
     {
       "path": "vector_cleanroom.py",
-      "sha256": "C72EF4EAD7CAC3F9E14BA5F3C47489B98BE789C277F14BAA1DBCE2F94DDFE94C",
-      "size": 315985
+      "sha256": "2D595BE2F52C0DAD833F71C51DD2949C028DC1E1D77E9ECCBB6114A0C470B92F",
+      "size": 317364
     },
     {
       "path": "workbench.bat",

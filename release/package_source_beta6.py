@@ -175,6 +175,7 @@ TEST_FILES = (
     "tests/test_source_repair_stage.py",
     "tests/test_shape_regularization_level.py",
     "tests/test_shape_regularization_stage.py",
+    "tests/test_shape_regularization_rect.py",
     "tests/test_source_flat_paint.py",
     "tests/test_source_topology_audit.py",
     "tests/test_source_object_audit.py",

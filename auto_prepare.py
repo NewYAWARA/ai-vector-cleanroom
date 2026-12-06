@@ -36,6 +36,11 @@ MAX_TOTAL_ANCHORS = 48000
 MAX_SVG_BYTES = 10 * 1024 * 1024
 TARGET_SIZE = 512
 GLOBAL_SIZE = 1200
+# Shape-regularization geometry claims go stale on a changed element; its
+# -hint, -verdict and -schema describe the source and stay.
+REGULAR_GEOMETRY_CLAIMS = frozenset({
+    "data-avc-regular-shape", "data-avc-regular-edits",
+    "data-avc-regular-tolerance-px", "data-avc-regular-max-deviation-px"})
 
 
 def _render_reference(svg_path, png_path, width, *, background=None):
@@ -380,7 +385,7 @@ def _invalidate_metadata(tree, changed, parent_digest, budget):
                 if key.startswith("data-avc-curve-") or key.startswith("data-avc-anchors-") or key in {
                         "data-avc-designer-anchors", "data-avc-error-budget-percent",
                         "data-avc-p95-error-percent", "data-avc-max-error-percent",
-                        "data-avc-source-edge"}:
+                        "data-avc-source-edge", *REGULAR_GEOMETRY_CLAIMS}:
                     element.attrib.pop(key)
             element.set("data-local-refine-status", "manual-review")
             element.set("data-local-refine-error-budget-percent", str(budget))

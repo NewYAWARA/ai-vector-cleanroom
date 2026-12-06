@@ -185,17 +185,44 @@ def _dilate(mask):
                                  for y in range(3) for x in range(3)])
 
 
-def _roundrect(points, budget, pixel_size, radius_override=None):
-    """Infer four straight sides and one common corner radius from the source.
+def _coverage_contour_points(coverage, valid=None):
+    """Return the 0.5-coverage crossings between 4-neighbour pixel centres.
 
-    The fit is only a proposal. Independent bidirectional contour distances,
-    corner checks and actual source-paint validation decide whether it is usable.
+    Pixel centres are at +0.5; the crossing is interpolated linearly between
+    the two centres.  Vertical neighbour pairs come first, then horizontal
+    ones, each in row-major order.  ``valid`` (optional, same shape) keeps
+    only crossings whose two pixels are both valid.
     """
-    from geometry_error_optimizer import _nearest_distances, _salient_corner_indices
+    points = []
+    for axis in (0, 1):
+        a = coverage[:-1, :] if axis == 0 else coverage[:, :-1]
+        b = coverage[1:, :] if axis == 0 else coverage[:, 1:]
+        crossing = (a > .5) != (b > .5)
+        if valid is not None:
+            crossing &= ((valid[:-1, :] & valid[1:, :]) if axis == 0
+                         else (valid[:, :-1] & valid[:, 1:]))
+        yy, xx = np.where(crossing)
+        t = (.5 - a[yy, xx]) / (b[yy, xx] - a[yy, xx])
+        points.extend(zip(xx + .5 + (t if axis == 1 else 0), yy + .5 + (t if axis == 0 else 0)))
+    return points
+
+
+def _roundrect_side_medians(points):
+    """Four side estimates: medians of the outer 10 % of each coordinate."""
     left = float(np.median(points[points[:, 0] <= np.quantile(points[:, 0], .1), 0]))
     right = float(np.median(points[points[:, 0] >= np.quantile(points[:, 0], .9), 0]))
     top = float(np.median(points[points[:, 1] <= np.quantile(points[:, 1], .1), 1]))
     bottom = float(np.median(points[points[:, 1] >= np.quantile(points[:, 1], .9), 1]))
+    return left, right, top, bottom
+
+
+def _roundrect_sides_and_radius(points, pixel_size, radius_override=None):
+    """Four straight sides and one common corner radius of contour points.
+
+    Raises when a straight side or a round corner lacks support.  The radius
+    range itself is the caller's check.
+    """
+    left, right, top, bottom = _roundrect_side_medians(points)
     width, height = right - left, bottom - top
     epsilon = max(pixel_size * .02, min(width, height) * .001)
     supports = [int(np.count_nonzero(np.abs(points[:, axis] - value) < epsilon))
@@ -214,6 +241,22 @@ def _roundrect(points, budget, pixel_size, radius_override=None):
         raise ValueError("source_gradient_roundrect_four_round_corners_missing")
     radii = u[corner] + v[corner] + np.sqrt(2*u[corner]*v[corner])
     radius = float(np.median(radii)) if radius_override is None else float(radius_override)
+    return {"left": left, "right": right, "top": top, "bottom": bottom,
+            "width": width, "height": height, "radius": radius, "mid": mid,
+            "flat_edge_samples": supports, "corner_samples": corner_supports}
+
+
+def _roundrect(points, budget, pixel_size, radius_override=None):
+    """Infer four straight sides and one common corner radius from the source.
+
+    The fit is only a proposal. Independent bidirectional contour distances,
+    corner checks and actual source-paint validation decide whether it is usable.
+    """
+    from geometry_error_optimizer import _nearest_distances, _salient_corner_indices
+    fit = _roundrect_sides_and_radius(points, pixel_size, radius_override)
+    left, right, top, bottom = fit["left"], fit["right"], fit["top"], fit["bottom"]
+    width, height, radius, mid = fit["width"], fit["height"], fit["radius"], fit["mid"]
+    supports, corner_supports = fit["flat_edge_samples"], fit["corner_samples"]
     if not pixel_size <= radius < min(width, height)/2 - pixel_size:
         raise ValueError("source_gradient_roundrect_radius_ambiguous")
     contour = []
@@ -335,13 +378,7 @@ def _propose(svg_text, source_path, *, budget_percent, shape):
             core &= np.roll(mask, d, axis=0) & np.roll(mask, d, axis=1)
         if not core.any() or np.any(coverage[core] < .97):
             raise ValueError("source_gradient_interior_opacity_ambiguity")
-        points = []
-        for axis in (0, 1):
-            a = coverage[:-1, :] if axis == 0 else coverage[:, :-1]
-            b = coverage[1:, :] if axis == 0 else coverage[:, 1:]
-            yy, xx = np.where((a > .5) != (b > .5))
-            t = (.5 - a[yy, xx]) / (b[yy, xx] - a[yy, xx])
-            points.extend(zip(xx + .5 + (t if axis == 1 else 0), yy + .5 + (t if axis == 0 else 0)))
+        points = _coverage_contour_points(coverage)
         if not 32 <= len(points) <= 8192:
             raise ValueError("source_gradient_contour_sample_budget")
         points = np.asarray(points) / [w, h] * view[2:] + view[:2]

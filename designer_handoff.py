@@ -366,6 +366,36 @@ def _display_label(owner, members, bbox, view_box, index):
     return f"{region}{kind} {index + 1:03d}"
 
 
+# Shape-regularization claims (PLAN 2.7, C1).  Only ``--geometry regular``
+# writes them, so other results never show these reasons.
+_REGULAR_SHAPE_NAMES = {"rect": "矩形", "round-rect": "圓角矩形", "stadium": "膠囊形"}
+_REGULAR_HINT_NAMES = {"rect": "矩形", "round-rect": "圓角矩形"}
+
+
+def _regularity_reasons(members):
+    """Unit reasons keyed on the regularity claims of its members."""
+    reasons = []
+    for member in members:
+        shape = _REGULAR_SHAPE_NAMES.get(member.get("data-avc-regular-shape"))
+        if shape:
+            tolerance = member.get("data-avc-regular-tolerance-px")
+            try:
+                tolerance = float(tolerance)
+            except (TypeError, ValueError):
+                tolerance = None
+            text = (f"已依原圖證據規整為{shape}（容差 {tolerance:.3f} 原圖像素）"
+                    if tolerance is not None and math.isfinite(tolerance)
+                    else f"已依原圖證據規整為{shape}")
+            if text not in reasons:
+                reasons.append(text)
+        hint = _REGULAR_HINT_NAMES.get(member.get("data-avc-regular-hint"))
+        if hint:
+            text = f"可能是{hint}，未套用；原圖證據不足以判定。"
+            if text not in reasons:
+                reasons.append(text)
+    return reasons
+
+
 def _manifest(root, parents, view_box, digest, report=None):
     objects = []
     source_report_supplied = report is not None
@@ -413,6 +443,9 @@ def _manifest(root, parents, view_box, digest, report=None):
         if any(member.get("data-avc-source-recovery") for member in members):
             action = "review"
             reasons.insert(0, "原圖中曾被描圖器漏掉的小細節已補回；請確認它是設計細節或雜點，尚未猜成理想圓形。")
+        for text in _regularity_reasons(members):
+            if text not in reasons:
+                reasons.append(text)
         if bbox is None:
             reasons.append("未提供可保守推算的全圖邊界；請以畫面定位，未產生猜測框。")
         # A region's bounding rectangle cannot identify its responsible unit.

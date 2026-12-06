@@ -308,6 +308,79 @@ class LocalRefineTests(unittest.TestCase):
         self.assertEqual((derived / "source_original.png").read_bytes(), b"unprocessed-original")
         self.assertEqual((derived / "source_reference.png").read_bytes(), b"source-bytes-preserved")
 
+    # A unit that holds a <rect> emitted by --geometry regular next to traced
+    # paths (PLAN C1 F8 and section 6 stop 7): the rect stays, the paths are
+    # refined.
+    PLATE = ('<rect id="plate" x="92" y="20" width="6" height="60" rx="2" ry="2" '
+             'data-avc-regular-shape="round-rect" data-avc-regular-tolerance-px="0.500" '
+             'data-avc-regular-max-deviation-px="0.030" '
+             'data-avc-regular-schema="shape-regularization/v1"/>')
+
+    def _unit_svg(self, members):
+        self.svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+                            f'<g id="object-mixed" fill="#126b45">{members}</g>'
+                            '<g id="object-locked"><rect id="locked" x="2" y="3" width="4" height="5" fill="red"/></g>'
+                            '</svg>', encoding="utf-8")
+
+    def _unit_payload(self):
+        manifest = build_handoff_manifest(self.svg)
+        return {"result": self.folder.name, "svg_sha256": manifest["svg_sha256"],
+                "decisions": {"object-mixed": "review", "object-locked": "keep"},
+                "object_ids": ["object-mixed"], "error_budget_percent": 0.25, "revision": None}
+
+    def test_regularized_rect_stays_and_the_rest_of_its_unit_is_refined(self):
+        self._unit_svg(self.PLATE + f'<path id="target" d="{DENSE}"/>')
+        requested = []
+        def worker(request):
+            requested.append(list(request["member_ids"]))
+            return self._worker(request)
+        before = ET.tostring(refine._by_id(ET.fromstring(normalized_svg_text(self.svg)))["plate"])
+        result = self._run(self._unit_payload(), worker)
+        self.assertEqual(requested, [["target"]])
+        self.assertEqual(result["summary"]["changed_paths"], 1)
+        derived = self.root / result["url"].split("result=", 1)[1]
+        plate = refine._by_id(ET.parse(next(derived.glob("*_vector.svg"))).getroot())["plate"]
+        self.assertEqual(ET.tostring(plate), before)
+        state = json.loads((derived / "handoff_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["decisions"], {"object-mixed": "review", "object-locked": "keep"})
+
+    def test_path_limit_and_refusals_count_only_the_unit_paths(self):
+        paths = "".join(f'<path id="{name}" d="{DENSE}"/>' for name in ("target", "p2", "p3", "p4"))
+        self._unit_svg(self.PLATE + paths)
+        requested = []
+        def worker(request):
+            requested.append(list(request["member_ids"]))
+            return self._worker(request)
+        self._run(self._unit_payload(), worker)
+        self.assertEqual(requested, [["target", "p2", "p3", "p4"]])
+        for label, members, message in (
+                ("only a regularized rect", self.PLATE, "原生形狀"),
+                ("five paths", self.PLATE + paths + f'<path id="p5" d="{DENSE}"/>', "最多精修 4 條"),
+                # Without the regular level's claim a native shape still
+                # refuses its unit, as before.
+                ("unclaimed rect", self.PLATE.replace(' data-avc-regular-shape="round-rect"', "")
+                 + f'<path id="target" d="{DENSE}"/>', "原生形狀")):
+            with self.subTest(label):
+                self._unit_svg(members)
+                with patch.object(refine, "_run_worker") as stub:
+                    with self.assertRaisesRegex(ValueError, message):
+                        refine.refine_result(self.root, self._unit_payload(), lock=threading.RLock())
+                    stub.assert_not_called()
+
+    def test_real_worker_refines_the_path_beside_a_regularized_rect(self):
+        from PIL import Image
+        Image.new("RGB", (100, 100), "white").save(self.source)
+        self._unit_svg(self.PLATE + f'<path id="target" d="{DENSE}"/>')
+        normalized = refine._by_id(ET.fromstring(normalized_svg_text(self.svg)))
+        result = refine.refine_result(self.root, self._unit_payload(), lock=threading.RLock())
+        derived = self.root / result["url"].split("result=", 1)[1]
+        after = refine._by_id(ET.parse(next(derived.glob("*_vector.svg"))).getroot())
+        self.assertEqual(ET.tostring(after["plate"]), ET.tostring(normalized["plate"]))
+        self.assertLess(_geometry(after["target"])[0], _geometry(normalized["target"])[0])
+        report = json.loads((derived / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["local_refine_history"][-1]["member_ids"], ["target"])
+        self.assertEqual(report["native_rectangles"], 2)
+
     def test_embedded_old_acceptance_is_invalidated(self):
         root = ET.parse(self.svg).getroot()
         metadata = ET.SubElement(root, "{http://www.w3.org/2000/svg}metadata", {"id": "ai-vector-cleanroom-metadata"})

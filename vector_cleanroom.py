@@ -2650,6 +2650,18 @@ def _replace_curve_refit_detail_with_frontier(
     return updated
 
 
+def _shape_regularization_generators(stats):
+    """Generators of the ``regular`` level: C1's rect family.
+
+    Paths a partial-paint gradient owns are excluded by id (PLAN 2.10).
+    """
+    import shape_regularization_stage as regularization
+
+    return (regularization.RectFamilyGenerator(
+        partial_paint_ids=regularization.partial_paint_ids(
+            getattr(stats, "gradient_info", None))),)
+
+
 def _attempt_shape_regularization_transaction(svg_path: Path, source_png: Path,
                                               reference_png: Path,
                                               flat_png: Path, metric_ref: Path,
@@ -2796,7 +2808,8 @@ def _attempt_shape_regularization_transaction(svg_path: Path, source_png: Path,
         }
         return regularization.attempt_shape_regularization(
             svg_path, Path(source_png), Path(reference_png),
-            native_mapping=native_mapping, guards=guards)
+            native_mapping=native_mapping, guards=guards,
+            generators=_shape_regularization_generators(stats))
     except ConversionInterrupted:
         raise
     except Exception as exc:
@@ -4836,6 +4849,17 @@ editing remains the final acceptance test.
         status = str(shape.get("status") or "unknown")
         if shape.get("reason"):
             status += f" ({shape['reason']})"
+        # Hint lines: kept paths that may be a regular shape (PLAN C1).
+        hint_names = {"rect": "rectangle", "round-rect": "rounded rectangle"}
+        hints = [row for row in shape.get("hints") or ()
+                 if isinstance(row, dict) and row.get("written") is True]
+        hint_lines = "".join(
+            f"    {row.get('id')}: may be a "
+            f"{hint_names.get(row.get('kind'), 'regular shape')}; not applied, "
+            "the source evidence cannot decide it.\n"
+            for row in hints[:20])
+        if len(hints) > 20:
+            hint_lines += f"    ... and {len(hints) - 20} more (see the report).\n"
         shape_block = f"""
 Shape regularization (opt-in: --geometry regular)
 -------------------------------------------------
@@ -4844,7 +4868,8 @@ Shape regularization (opt-in: --geometry regular)
   - Kept as drawn (systematic deviation): {_count('kept_drawn')}
   - Undecidable, left as free curves: {_count('undecidable')}
   - Rejected by guards: {_count('rejected_by_guard')}
-
+  - Hints (possible regular shape, not applied): {len(hints)}
+{hint_lines}
 A traced outline is replaced only where the original pixels cannot tell it
 apart from the regular shape; everything else stays as drawn.
 """
@@ -5579,9 +5604,12 @@ def process_one(img_path: Path, out_base: str, args, output_dir: Path,
         enhancement_report.setdefault("stages", {})[
             "shape_regularization"] = shape_report
         if shape_report.get("status") in ("committed", "partially_committed"):
+            written_hints = sum(
+                1 for row in shape_report.get("hints") or ()
+                if isinstance(row, dict) and row.get("written") is True)
             print(f"  Shape regularization {shape_report['status']}: "
                   f"{len(shape_report.get('committed') or [])} "
-                  "source-verified element(s)")
+                  f"source-verified element(s), {written_hints} hint(s)")
         elif shape_report.get("status") == "rolled_back":
             print("  Shape regularization rolled back: a guard rejected it")
         if shape_warning:

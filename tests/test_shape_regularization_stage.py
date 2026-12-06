@@ -169,7 +169,7 @@ class ShapeRegularizationShellTests(unittest.TestCase):
                     "before_sha256", "after_sha256", "elapsed_seconds"):
             self.assertIn(key, report)
         policy = report["tolerance_policy"]
-        self.assertIs(policy["PROTECT_SUBTAU_SYSTEMATIC"], False)
+        self.assertIs(policy["PROTECT_SUBTAU_SYSTEMATIC"], True)
         self.assertEqual(policy["INK_INK_BINS"], "undecidable")
         self.assertEqual((policy["tau_minimum_px"], policy["tau_maximum_px"]),
                          (0.5, 1.0))
@@ -518,6 +518,9 @@ class DecisionRuleTests(unittest.TestCase):
                              stage.VERDICT_KEEP_DRAWN)
             self.assertEqual(stage.decide(_evidence(0.3, A3=0.1))["verdict"],
                              stage.VERDICT_ACCEPT)
+        with mock.patch.object(stage, "PROTECT_SUBTAU_SYSTEMATIC", False):
+            self.assertEqual(stage.decide(_evidence(0.3, A3=0.2))["verdict"],
+                             stage.VERDICT_ACCEPT)
 
 
 class ScreenTests(_EngineCase):
@@ -562,7 +565,10 @@ class ScreenTests(_EngineCase):
         original = stage.attempt_shape_regularization
 
         def inject(*args, **kwargs):
-            return original(*args, generators=(_Generator(build),), **kwargs)
+            # The binding passes the level's generators (C1's rect family);
+            # the injected generator takes their place.
+            kwargs["generators"] = (_Generator(build),)
+            return original(*args, **kwargs)
 
         with mock.patch.object(stage, "attempt_shape_regularization", inject):
             report = vector_cleanroom._attempt_shape_regularization_transaction(

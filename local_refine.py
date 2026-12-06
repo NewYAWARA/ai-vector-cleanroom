@@ -31,6 +31,25 @@ MAX_TOTAL_ANCHORS = 1536
 MAX_SVG_BYTES = 5 * 1024 * 1024
 TIMEOUT_SECONDS = 60
 GEOMETRY = {"d", "cx", "cy", "r", "rx", "ry", "transform"}
+# Claims that certify the old geometry.  Shape-regularization geometry claims
+# go too; its -hint, -verdict and -schema describe the source and stay.
+GEOMETRY_CLAIMS = frozenset({
+    "data-avc-designer-anchors", "data-avc-error-budget-percent",
+    "data-avc-p95-error-percent", "data-avc-max-error-percent",
+    "data-avc-source-edge",
+    "data-avc-regular-shape", "data-avc-regular-edits",
+    "data-avc-regular-tolerance-px", "data-avc-regular-max-deviation-px"})
+# A whole-element shape the regular geometry level emitted (a <rect> at C1).
+# It is already native, so a selected unit refines only its other members.
+REGULAR_SHAPE_CLAIM = "data-avc-regular-shape"
+
+
+def _strip_geometry_claims(item):
+    """Drop the geometry claims of one changed element."""
+    for key in list(item.attrib):
+        if (key.startswith("data-avc-curve-") or key.startswith("data-avc-anchors-")
+                or key in GEOMETRY_CLAIMS):
+            item.attrib.pop(key)
 
 
 def _digest(payload):
@@ -64,12 +83,19 @@ def _selection(root, manifest, decisions, object_ids, history):
             raise ValueError("精修歷史缺少有效物件身分")
         previous.update(members)
     members = [member for identifier in object_ids for member in units[identifier]["member_ids"]]
+    elements = _by_id(root)
+    # Regularized shapes stay as they are (the boundary check in refine_result
+    # proves it); the limits and checks below apply to the remaining members.
+    members = [member for member in members
+               if elements.get(member) is None
+               or elements[member].get(REGULAR_SHAPE_CLAIM) is None]
+    if not members:
+        raise ValueError("目前僅支援封閉單色填色 path；原生形狀、文字與其他物件請人工處理")
     if len(members) > MAX_PATHS:
         raise ValueError("一次最多精修 4 條封閉單色路徑，請縮小選取範圍")
     if previous.intersection(members):
         raise ValueError("這個物件已精修過；請回到原始版本選擇另一誤差，避免累積漂移")
     parents = {child: parent for parent in root.iter() for child in parent}
-    elements = _by_id(root)
     total = 0
     for identifier in members:
         element = elements[identifier]
@@ -381,12 +407,7 @@ def refine_result(output_root, payload, *, lock):
                                         "parent_svg_sha256": manifest["svg_sha256"]})
         for identifier in changed:
             item = _by_id(final_tree)[identifier]
-            for key in list(item.attrib):
-                if (key.startswith("data-avc-curve-") or key.startswith("data-avc-anchors-")
-                        or key in {"data-avc-designer-anchors", "data-avc-error-budget-percent",
-                                   "data-avc-p95-error-percent", "data-avc-max-error-percent",
-                                   "data-avc-source-edge"}):
-                    item.attrib.pop(key)
+            _strip_geometry_claims(item)
             item.set("data-local-refine-status", "manual-review")
             item.set("data-local-refine-error-budget-percent", str(budget))
         _write_svg(after_path, final_tree)
